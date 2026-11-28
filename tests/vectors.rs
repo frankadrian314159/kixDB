@@ -107,6 +107,11 @@ fn narrow_and_wide_ranges_of_values_look_up_and_group_alike() {
         ("1000000000000 * distinct a", "distinct w"),
         ("value select i by a, b from t", "value select i by w, b from t"),
         ("value select i by b, a from t", "value select i by b, w from t"),
+        // three columns: all spanning few values, some, none, and too many combinations for a table
+        ("value select i by a, b, d from t", "value select i by w, b, d from t"),
+        ("value select i by a, b, d from t", "value select i by w, w, w, b from t"),
+        ("value select i by a, a, a from t", "value select i by w, w, w from t"),
+        ("count distinct ([] p; q; a)", "count distinct flip (p; q; a)"),
         // two columns whose pairs are too many for a table
         ("count distinct ([] p; q)", "count distinct flip (p; q)"),
     ] {

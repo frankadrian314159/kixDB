@@ -79,11 +79,11 @@ impl Inner {
         *self.unsettled.lock().unwrap_or_else(|e| e.into_inner()) = (!settled).then(|| Instant::now() + RETRY);
     }
 
-    /// Drop the row counts of the tables the operations change (of all, without any).
+    /// Drop the row counts of the tables whose rows the operations may add or remove (of all, without any).
     fn forget_counts(&self, ops: Option<&[(usize, TxnOp)]>) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         match ops {
-            Some(ops) => ops.iter().filter(|o| o.1.changes()).for_each(|(_, op)| {
+            Some(ops) => ops.iter().filter(|o| o.1.changes() && !o.1.keeps_rows()).for_each(|(_, op)| {
                 rows.remove(&intern(op.table()));
             }),
             None => rows.clear(),

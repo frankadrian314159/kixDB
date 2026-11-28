@@ -24,6 +24,20 @@ fn tables_are_spread_over_the_shards_as_declared() {
 }
 
 #[test]
+fn inserts_number_their_rows_as_one_engine_does() {
+    let mut p = Pair::new(3);
+    for statement in [
+        ".kix.dist[`u; `sharded; `k]", "u: ([k: 1 2] v: 3 4)",
+        // one key twice among the rows makes one row
+        "`u insert (5 5; 6 7)", "`u insert (8; 9)", "`u upsert (1 20; 0 0)", "`u insert (21; 0)",
+        "t: ([] k: til 10; v: til 10)", "update v: 0 from `t where k > 3", "`t insert (10; 1)",
+        "delete from `t where k < 3", "`t insert (11; 1)",
+    ] {
+        p.check(statement);
+    }
+}
+
+#[test]
 fn queries_are_pushed_to_the_shards() {
     let mut p = market(3);
     // routed to one shard, where even order-dependent functions are exact

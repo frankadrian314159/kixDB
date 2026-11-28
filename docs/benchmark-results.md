@@ -1,5 +1,33 @@
 # Benchmark results: scale factor 0.3
 
+## Bulk bytes, grouping by several columns and cluster row counts
+
+Measured 2026-11-28 on mains power: the engine, cluster and grouping code as it was before commit `0c32dd0`, against
+the code now. One run each, with each statement repeated within the run; differences under about 20% may be noise.
+
+* **IPC** copies vectors of numbers and temporals as blocks on little-endian machines
+  ([ipc/mod.rs](../src/ipc/mod.rs)). For 10,000,000 items: serialising longs 49 to 31 ms, deserialising longs 41 to 26 ms
+  and floats 41 to 28 ms. Reading saved longs with `get` was no faster (78 and 84 ms).
+* **Grouping** numbers two or three columns in one pass where that helps ([ops.rs](../src/engine/ops.rs)). `0c32dd0`
+  did so by hashing arrays, which was slower than before for several mixes of columns. Milliseconds for
+  `select count i by` on 5,000,000 rows (a *narrow* column spans few enough values to have a slot each):
+
+| Columns | Before | `0c32dd0` | now |
+| --- | ---: | ---: | ---: |
+| 2 narrow | 37 | 28 | 28 |
+| 2 wide | 326 | 484 | 330 |
+| 1 narrow, 1 wide | 71 | 99 | 66 |
+| 3 narrow, many combinations | 200 | 232 | 195 |
+| 3 narrow, few combinations | 31 | | 25 |
+| 3 wide | 34 | 37 | 29 |
+| 2 narrow, 1 wide | 82 | 148 | 91 |
+| 1 narrow, 2 wide | 64 | | 75 |
+
+* **Cluster writes** (three shards in one process; two runs): inserting 100,000 rows took 9 to 29% less time, and
+  assigning a table of 1,000 rows and then inserting one about 15% less. One-row inserts did not change beyond the
+  noise. An `update` now keeps the control node's row count of its table, and a keyed `insert` with one key twice among
+  its rows no longer leaves that count too high (later inserts returned wrong row numbers).
+
 ## `distinct` on the shards
 
 Measured 2026-11-27 **on battery**, where the machine is about half as fast: the build with [row-wise

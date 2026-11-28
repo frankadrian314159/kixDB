@@ -10,6 +10,7 @@ use crate::plan::{distinct_query, has_adverb, has_query, is_constant, rowwise, s
 use crate::Inner;
 use kix_shared_ces::wire::{ForwardReply, ForwardReq, Forwarded, LoadMode, LoadReq, MemberReq, MutateReq, TxnOp, Work, ORD_COL};
 use kixdb::ast::{ColSpec, Expr, QSql, QSqlKind};
+use kixdb::engine::ops::group_rows;
 use kixdb::engine::qsql::resolve_col_names;
 use kixdb::engine::{changes, DistMode, Workspace};
 use kixdb::ipc::{decode_k_payload, encode_k_payload, encode_k_stored};
@@ -976,10 +977,7 @@ impl ClusterSession {
         let schema = t.schema.concat(&coerced.take(0))?;
         let known_before = self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).get(&t.name).copied();
         let before = match verb {
-            "insert" => match known_before {
-                Some(n) => n as i64,
-                None => self.inner.rows_of(&t)? as i64,
-            },
+            "insert" => self.inner.rows_of(&t)? as i64,
             _ => 0,
         };
         let parts = self.inner.split(&t, &coerced)?;
@@ -1011,8 +1009,12 @@ impl ClusterSession {
             false => Ok(()),
         })?;
         if verb == "insert" {
-            // (an insert that is made adds every row)
-            self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).insert(t.name, before as usize + coerced.nrows());
+            // (an insert that is made adds every row, or in a keyed table a row for every key)
+            let added = match t.nkeys {
+                0 => coerced.nrows(),
+                n => group_rows(&coerced.vals[..n], coerced.nrows()).0.len(),
+            };
+            self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).insert(t.name, before as usize + added);
         } else if verb == "upsert" && t.nkeys == 0 {
             if let Some(n) = known_before {
                 self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).insert(t.name, n + coerced.nrows());

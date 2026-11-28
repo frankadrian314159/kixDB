@@ -2,7 +2,7 @@
 //!
 //! A query is a `DoGet` whose ticket is a [`Fragment`]; its result streams back as Arrow batches. Everything else is an
 //! action.
-use kixdb::ast::Expr;
+use kixdb::ast::{Expr, QSqlKind};
 use kixdb::ipc::{decode_k_payload, encode_k_stored};
 use kixdb::{KError, K};
 use serde::{Deserialize, Serialize};
@@ -179,6 +179,11 @@ impl TxnOp {
     /// Whether it changes anything (a duplicate check only looks).
     pub fn changes(&self) -> bool {
         !matches!(self, TxnOp::Load(LoadReq { mode: LoadMode::CheckInsert, .. }))
+    }
+
+    /// Whether it leaves its table with as many rows as before, as an `update` does.
+    pub fn keeps_rows(&self) -> bool {
+        matches!(self, TxnOp::Mutate(MutateReq { query: Expr::Query(q), .. }) if q.kind == QSqlKind::Update)
     }
 }
 
