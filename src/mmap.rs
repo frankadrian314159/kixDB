@@ -155,18 +155,47 @@ impl Drop for Mmap {
 
 static REPLACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Write `data` to `path`, moving aside any actively mapped file on Windows (`ERROR_USER_MAPPED_FILE = 1224`) first.
+/// A number that changes when a file is replaced, so that mappings kept from before can be told apart.
+pub fn replacements() -> u64 {
+    REPLACE_SEQ.load(Ordering::SeqCst)
+}
+
+/// Give `path` the contents `data` without changing a file that readers may have mapped: a new file is written beside it
+/// and renamed over it. (A mapped file that is overwritten shows its readers the new bytes, and one that is shortened
+/// crashes them on Unix.)
 pub fn write_file_replacing(path: &Path, data: &[u8]) -> io::Result<()> {
-    match fs::write(path, data) {
-        Ok(()) => Ok(()),
-        Err(e) if cfg!(windows) && path.exists() && (e.raw_os_error() == Some(1224) || e.kind() == io::ErrorKind::PermissionDenied) => {
-            let seq = REPLACE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let aside = path.with_extension(format!("kix_old_{}_{seq}", std::process::id()));
-            fs::rename(path, &aside)?;
-            let res = fs::write(path, data);
-            let _ = fs::remove_file(&aside);
-            res
-        }
-        Err(e) => Err(e),
+    // (a link is followed; a read-only file, a pipe or a device is written to as it is)
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let old = fs::metadata(&path).ok();
+    if old.as_ref().is_some_and(|m| !m.is_file() || m.permissions().readonly()) {
+        return fs::write(&path, data);
     }
+    let beside = |kind: &str| {
+        let (name, seq) = (path.file_name().unwrap_or_default().to_string_lossy(), REPLACE_SEQ.fetch_add(1, Ordering::Relaxed));
+        path.with_file_name(format!(".{name}.kix_{kind}_{}_{seq}", std::process::id()))
+    };
+    let new = beside("new");
+    let written = fs::write(&new, data)
+        .and_then(|()| old.map_or(Ok(()), |m| fs::set_permissions(&new, m.permissions())))
+        .and_then(|()| {
+            fs::rename(&new, &path).or_else(|e| {
+                if !cfg!(windows) {
+                    return Err(e);
+                }
+                // Windows may refuse to rename over a mapped file, though it lets that file be renamed
+                let aside = beside("old");
+                fs::rename(&path, &aside)?;
+                let renamed = fs::rename(&new, &path);
+                let _ = match renamed {
+                    Ok(()) => fs::remove_file(&aside),
+                    Err(_) => fs::rename(&aside, &path),
+                };
+                renamed
+            })
+        });
+    match written {
+        Ok(()) => _ = REPLACE_SEQ.fetch_add(1, Ordering::SeqCst),
+        Err(_) => _ = fs::remove_file(&new),
+    }
+    written
 }

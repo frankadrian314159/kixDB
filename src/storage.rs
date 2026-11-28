@@ -8,7 +8,7 @@ use crate::ast::Expr;
 use crate::engine::Workspace;
 use crate::error::{KError, KResult};
 use crate::ipc::{decode_k_payload, encode_k_stored};
-use crate::mmap::{write_file_replacing, Mmap};
+use crate::mmap::{replacements, write_file_replacing, Mmap};
 use crate::sym::{intern, resolve, SymId};
 use crate::types::*;
 use std::collections::HashMap;
@@ -29,12 +29,19 @@ pub enum PartKind {
     Int,
 }
 
+/// The mapped files of a partition's columns, by name.
+pub type ColumnFiles = HashMap<SymId, Arc<Mmap>>;
+
+/// Held to write the files of a splayed table, and shared to map several of them, so that a query never gets some from
+/// before a write and some from after it. (Files are replaced, not overwritten, so mappings stay as they were made.)
+static TABLE_FILES: RwLock<()> = RwLock::new(());
+
 #[derive(Clone, Debug)]
 pub struct PartitionSlice {
     pub part_val: K,
     pub path: PathBuf,
-    /// Persistent memory-mapped column files when `.Q.MAP[]` is enabled.
-    pub mapped: Arc<RwLock<HashMap<SymId, Arc<Mmap>>>>,
+    /// Persistent memory-mapped column files when `.Q.MAP[]` is enabled, and `replacements()` when they were made.
+    pub mapped: Arc<RwLock<(u64, ColumnFiles)>>,
 }
 
 impl PartitionSlice {
@@ -42,12 +49,12 @@ impl PartitionSlice {
         Self {
             part_val,
             path,
-            mapped: Arc::new(RwLock::new(HashMap::new())),
+            mapped: Arc::default(),
         }
     }
 
     pub fn unmap(&self) {
-        self.mapped.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mapped.write().unwrap_or_else(|e| e.into_inner()).1.clear();
     }
 }
 
@@ -79,7 +86,7 @@ impl PartitionedTable {
         self.slices
             .iter()
             .chain(&self.hidden)
-            .map(|s| s.mapped.read().unwrap_or_else(|e| e.into_inner()).values().map(|m| m.len()).sum::<usize>())
+            .map(|s| s.mapped.read().unwrap_or_else(|e| e.into_inner()).1.values().map(|m| m.len()).sum::<usize>())
             .sum()
     }
 }
@@ -176,7 +183,7 @@ pub fn append_value(path: &Path, x: &K) -> KResult<()> {
     }
     match (read_flat_k(path)?, items) {
         (K::Vector(ColVec::General(_, held)), Some(items)) => {
-            Ok(fs::write(path, [LOG_MAGIC.to_vec(), log_records(held.iter().chain(&items))].concat())?)
+            Ok(write_file_replacing(path, &[LOG_MAGIC.to_vec(), log_records(held.iter().chain(&items))].concat())?)
         }
         (held, _) => write_flat_k(path, &crate::engine::ops::eval_binary_prim(",", &held, x)?),
     }
@@ -462,6 +469,7 @@ pub fn load_file(path: &Path) -> KResult<K> {
 
 pub fn write_splayed_table(dir: &Path, flip: &Flip) -> KResult<()> {
     fs::create_dir_all(dir)?;
+    let _files = TABLE_FILES.write().unwrap_or_else(|e| e.into_inner());
     let d_vec = K::Vector(ColVec::Sym(Attr::None, Arc::new(flip.cols.clone())));
     write_flat_k(&dir.join(".d"), &d_vec)?;
     for (col_sym, col_vec) in flip.cols.iter().zip(&flip.vals) {
@@ -600,16 +608,23 @@ fn empty_part_col(kind: &PartKind) -> ColVec {
 
 /// Map (and optionally cache under `.Q.MAP[]`) a column file or `.d` of `slice`, returning `None` if absent on disk.
 pub fn slice_column_mmap(pt: &PartitionedTable, slice: &PartitionSlice, col: SymId) -> KResult<Option<Arc<Mmap>>> {
-    if let Some(m) = slice.mapped.read().unwrap_or_else(|e| e.into_inner()).get(&col).cloned() {
-        return Ok(Some(m));
+    let now = replacements();
+    let held = slice.mapped.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = held.1.get(&col).filter(|_| held.0 == now) {
+        return Ok(Some(m.clone()));
     }
+    drop(held);
     let file = slice.path.join(resolve(col));
     if !file.exists() {
         return Ok(None);
     }
     let m = Arc::new(Mmap::open(&file)?);
     if pt.keep_mapped.load(Ordering::Relaxed) {
-        slice.mapped.write().unwrap_or_else(|e| e.into_inner()).insert(col, m.clone());
+        let mut held = slice.mapped.write().unwrap_or_else(|e| e.into_inner());
+        if held.0 != now {
+            *held = (now, ColumnFiles::new());
+        }
+        held.1.insert(col, m.clone());
     }
     Ok(Some(m))
 }
@@ -630,16 +645,31 @@ pub fn map_partitioned_table(pt: &PartitionedTable) -> KResult<()> {
 
 /// Row count of `slice` in `O(1)` by inspecting the first on-disk column header (`0` if the slice directory is virtual/absent).
 pub fn slice_row_count(pt: &PartitionedTable, slice: &PartitionSlice) -> KResult<usize> {
-    let d_sym = intern(".d");
-    let Some(d_mmap) = slice_column_mmap(pt, slice, d_sym)? else {
-        return Ok(0);
+    Ok(open_slice(pt, slice, &[])?.map_or(0, |(rows, _)| rows))
+}
+
+/// What a query reads of a partition: its row count, and the files of those of `cols` that it has, all as one write left
+/// them. `None` if the partition lacks the table.
+fn open_slice(pt: &PartitionedTable, slice: &PartitionSlice, cols: &[SymId]) -> KResult<Option<(usize, ColumnFiles)>> {
+    let _files = TABLE_FILES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(d_mmap) = slice_column_mmap(pt, slice, intern(".d"))? else {
+        return Ok(None);
     };
-    let K::Vector(ColVec::Sym(_, cols)) = decode_flat_bytes(&d_mmap, &slice.path.join(".d"))? else {
+    let mut files = ColumnFiles::new();
+    for &c in cols {
+        if let Some(m) = slice_column_mmap(pt, slice, c)? {
+            files.insert(c, m);
+        }
+    }
+    let K::Vector(ColVec::Sym(_, held)) = decode_flat_bytes(&d_mmap, &slice.path.join(".d"))? else {
         return Err(KError::io("corrupt splayed .d file"));
     };
-    let Some(&first_col) = cols.first() else { return Ok(0) };
-    let Some(col_mmap) = slice_column_mmap(pt, slice, first_col)? else { return Ok(0) };
-    Ok(peek_flat_vec_header(&col_mmap, &slice.path.join(resolve(first_col)))?.3)
+    let first = match held.first() {
+        Some(&c) => slice_column_mmap(pt, slice, c)?.map(|m| (c, m)),
+        None => None,
+    };
+    let rows = first.map_or(Ok(0), |(c, m)| peek_flat_vec_header(&m, &slice.path.join(resolve(c))).map(|h| h.3))?;
+    Ok(Some((rows, files)))
 }
 
 /// Read a 0-row prototype `ColVec` preserving on-disk `Attr`, `Enum` tag, and `Strings` (`'C'`) type for `meta` and `.Q.vp`.
@@ -677,6 +707,7 @@ fn read_schema_col(buf: &[u8], path: &Path) -> KResult<ColVec> {
 pub fn partitioned_schema_flip(pt: &PartitionedTable, vp_proto: Option<&Flip>, include_part_col: bool) -> KResult<Flip> {
     let on_disk = pt.cols.get(1..).unwrap_or_default();
     let sample = pt.slices.iter().rev().chain(pt.hidden.iter().rev()).find(|s| s.path.join(".d").exists());
+    let opened = sample.map(|s| open_slice(pt, s, on_disk)).transpose()?.flatten();
     let mut cols = Vec::with_capacity(pt.cols.len());
     let mut vals = Vec::with_capacity(pt.cols.len());
     if include_part_col {
@@ -684,8 +715,8 @@ pub fn partitioned_schema_flip(pt: &PartitionedTable, vp_proto: Option<&Flip>, i
         vals.push(empty_part_col(&pt.kind));
     }
     for &c in on_disk {
-        let empty_cv = match sample.map(|s| slice_column_mmap(pt, s, c)).transpose()?.flatten() {
-            Some(m) => sample.map(|s| read_schema_col(&m, &s.path.join(resolve(c)))).transpose()?.unwrap(),
+        let empty_cv = match sample.zip(opened.as_ref().and_then(|(_, files)| files.get(&c))) {
+            Some((s, m)) => read_schema_col(m, &s.path.join(resolve(c)))?,
             None => vp_proto
                 .and_then(|vp| vp.col(c))
                 .cloned()
@@ -769,22 +800,20 @@ pub fn load_partitioned_filtered(
 
     let mut slice_results: Vec<(K, usize, Vec<ColVec>)> = Vec::with_capacity(selected_slices.len());
     let mut total_rows = 0usize;
-    let d_sym = intern(".d");
+    let read: Vec<SymId> = wanted.iter().chain(slice_filters.iter().map(|(c, _)| c)).copied().collect();
 
     for slice in &selected_slices {
-        let has_dir = slice_column_mmap(pt, slice, d_sym)?.is_some();
-        if !has_dir {
+        let Some((slice_nrows, files)) = open_slice(pt, slice, &read)? else {
             if vp_proto.is_some() {
                 continue;
             }
             return Err(KError::io(format!("missing partition slice '{}'", slice.path.display())));
-        }
-        let slice_nrows = slice_row_count(pt, slice)?;
+        };
         if slice_nrows == 0 {
             // Still verify missing columns when `vp_proto` is absent so `'mismatch` is consistent on empty slices!
             if vp_proto.is_none() {
                 for &c in &wanted {
-                    if slice_column_mmap(pt, slice, c)?.is_none() {
+                    if !files.contains_key(&c) {
                         return Err(KError::new("mismatch", format!("{} has no column {}", slice.path.display(), resolve(c))));
                     }
                 }
@@ -793,8 +822,8 @@ pub fn load_partitioned_filtered(
         }
 
         let read_col = |c: SymId, rows: Option<&[usize]>| -> KResult<ColVec> {
-            match slice_column_mmap(pt, slice, c)? {
-                Some(m) => read_mapped_col(&m, &slice.path.join(resolve(c)), rows),
+            match files.get(&c) {
+                Some(m) => read_mapped_col(m, &slice.path.join(resolve(c)), rows),
                 None => {
                     let proto = vp_proto
                         .and_then(|vp| vp.col(c))
@@ -839,7 +868,7 @@ pub fn load_partitioned_filtered(
             // Validate schema on 0 surviving rows when `vp_proto` is absent
             if vp_proto.is_none() {
                 for &c in &wanted {
-                    if slice_column_mmap(pt, slice, c)?.is_none() {
+                    if !files.contains_key(&c) {
                         return Err(KError::new("mismatch", format!("{} has no column {}", slice.path.display(), resolve(c))));
                     }
                 }

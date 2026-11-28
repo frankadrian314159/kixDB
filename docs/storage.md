@@ -187,4 +187,7 @@ whose partitions belong to it too.
   cached `O(1)` hash, run-range, and inverted indexes. A column keeps `` `g# `` as it is added to (`insert`, `,:`); its
   index is built the second time the column is looked in without having changed.
 * Splayed and partitioned column files are read through read-only OS memory mappings (`Mmap`), extracting only the
-  surviving rows when filtered.
+  surviving rows when filtered. A file that is rewritten is replaced by a new one, so a query that is reading the old
+  one is not disturbed, and a query gets each partition's columns as one write of the table left them, all from before
+  it or all from after. This holds within one process: a query may see part of a write that another process is making.
+  (Such a program must also replace mapped files, not overwrite them.)
