@@ -27,6 +27,10 @@ the code now. One run each, with each statement repeated within the run; differe
   assigning a table of 1,000 rows and then inserting one about 15% less. One-row inserts did not change beyond the
   noise. An `update` now keeps the control node's row count of its table, and a keyed `insert` with one key twice among
   its rows no longer leaves that count too high (later inserts returned wrong row numbers).
+* **Keyed writes** (against the changes above, one run): a keyed `insert` now sends each shard its rows once, to be
+  checked and stored together, and the shards answer an `insert` or `upsert` with the number of rows added, so the
+  count need not be asked for again. One row: 0.37 to 0.21 ms; 10,000 rows: 4.2 to 3.1 ms; a one-row `upsert` and then
+  an `insert`: 0.81 to 0.41 ms. An `insert` of 12 rows over all three shards did not change (0.59 ms).
 
 ## `distinct` on the shards
 

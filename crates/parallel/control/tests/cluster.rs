@@ -31,7 +31,13 @@ fn inserts_number_their_rows_as_one_engine_does() {
         // one key twice among the rows makes one row
         "`u insert (5 5; 6 7)", "`u insert (8; 9)", "`u upsert (1 20; 0 0)", "`u insert (21; 0)",
         "t: ([] k: til 10; v: til 10)", "update v: 0 from `t where k > 3", "`t insert (10; 1)",
-        "delete from `t where k < 3", "`t insert (11; 1)",
+        "delete from `t where k < 3", "`t insert (11; 1)", "`t upsert (12 13; 1 1)", "`t insert (14; 1)",
+        // an upsert adds a row for each key that is new
+        "`u upsert (5 30 30 31; 1 1 1 1)", "`u insert (32; 0)",
+        // an insert of a key that is there changes nothing, on any shard
+        "`u insert (40 41 1 42; 0 0 0 0)", "0!u", "`u insert (43; 0)",
+        ".kix.dist[`r; `replicated]", "r: ([k: 1 2] v: 3 4)", "`r insert (5 5; 6 7)", "`r upsert (1 8; 0 0)",
+        "`r insert (2; 0)", "`r insert (9; 0)", "0!r",
     ] {
         p.check(statement);
     }

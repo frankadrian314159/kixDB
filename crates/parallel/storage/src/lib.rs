@@ -178,16 +178,19 @@ fn staged_value(conn: &mut Connection, staged: &Changes, name: &str) -> KResult<
     }
 }
 
-/// What a load would change on the engine behind `conn`, were `staged` made first.
-fn load_changes(conn: &mut Connection, staged: &Changes, req: &LoadReq) -> KResult<Changes> {
+/// What a load would change on the engine behind `conn`, were `staged` made first, and how many rows it would add to
+/// the table (0 when it replaces or removes the table).
+fn load_changes(conn: &mut Connection, staged: &Changes, req: &LoadReq) -> KResult<(Changes, usize)> {
     let (table, ords) = (intern(&req.table), intern(&ord_var(&req.table)));
-    if req.mode == LoadMode::Drop {
-        return Ok(vec![(table, Write::Value(None)), (ords, Write::Value(None))]);
+    match req.mode {
+        LoadMode::Drop => return Ok((vec![(table, Write::Value(None)), (ords, Write::Value(None))], 0)),
+        LoadMode::Checked => return Ok((vec![], 0)),
+        _ => {}
     }
     let rows = req.rows()?;
     if req.mode == LoadMode::Replace {
         let ordinals = req.ords.clone().map(long_vec);
-        return Ok(vec![(table, Write::Value(Some(rows))), (ords, Write::Value(ordinals))]);
+        return Ok((vec![(table, Write::Value(Some(rows))), (ords, Write::Value(ordinals))], 0));
     }
     let incoming = unkeyed(&rows)?;
     let current = staged_value(conn, staged, &req.table)?;
@@ -195,16 +198,14 @@ fn load_changes(conn: &mut Connection, staged: &Changes, req: &LoadReq) -> KResu
     let incoming = conn.enumerate_rows(&unkeyed(&current)?, incoming, false)?;
     let keyed = match (&current, req.mode) {
         (K::Table(_), LoadMode::Append) => None,
-        (K::KeyedTable(kt), LoadMode::Upsert | LoadMode::CheckInsert) => Some(kt),
+        (K::KeyedTable(kt), LoadMode::Upsert | LoadMode::Insert) => Some(kt),
         _ => return Err(KError::ty(format!("table `{} does not accept this load", req.table))),
     };
     let key_columns = |kt: &KeyedTable| incoming.vals[..kt.keys.ncols()].iter().collect::<Vec<_>>();
-    if req.mode == LoadMode::CheckInsert {
-        let found = keyed.map(|kt| match_keys(kt, &key_columns(kt), incoming.nrows()));
-        return match found.is_some_and(|f| f.iter().any(Option::is_some)) {
-            true => Err(KError::new("insert", "duplicate key in keyed table insert")),
-            false => Ok(vec![]),
-        };
+    if let Some(kt) = keyed.filter(|_| req.mode == LoadMode::Insert) {
+        if match_keys(kt, &key_columns(kt), incoming.nrows()).iter().any(Option::is_some) {
+            return Err(KError::new("insert", "duplicate key in keyed table insert"));
+        }
     }
     // the table is changed where it can be, and otherwise rebuilt; `added`: the incoming rows that become new rows
     let (write, added) = match row_changes(&current, &incoming, false)? {
@@ -231,7 +232,7 @@ fn load_changes(conn: &mut Connection, staged: &Changes, req: &LoadReq) -> KResu
         let tail = ColVec::Long(Attr::None, Arc::new(added.iter().map(|&i| new[i]).collect()));
         changes.push((ords, Write::Change(vec![(0, ColChange::Append { at: held as u64, tail })])));
     }
-    Ok(changes)
+    Ok((changes, added.len()))
 }
 
 /// Work out an `update` / `delete` over a slice: the empty table with the resulting columns, and what would change.
@@ -367,7 +368,7 @@ impl Core {
             .map_err(|e| wire::status_of(&e))
     }
 
-    async fn load(self: &Arc<Self>, req: LoadReq, term: u64) -> Result<(), Status> {
+    async fn load(self: &Arc<Self>, req: LoadReq, term: u64) -> Result<usize, Status> {
         self.blocking(move |core, conn| {
             let _one = core.writes.lock().unwrap_or_else(|e| e.into_inner());
             // (temporary tables come from other shards too, which give no term, and change nothing that is kept)
@@ -375,8 +376,9 @@ impl Core {
                 check_term(&core.server, term)?;
             }
             txn::check_free(&core.server, &req.table)?;
-            let changes = load_changes(conn, &vec![], &req)?;
-            conn.write_vars(changes)
+            let (changes, added) = load_changes(conn, &vec![], &req)?;
+            conn.write_vars(changes)?;
+            Ok(added)
         })
         .await
     }
@@ -412,7 +414,7 @@ impl Core {
             let addr = peers[i].clone();
             async move {
                 if i == me {
-                    self.load(req, term).await
+                    self.load(req, term).await.map(drop)
                 } else {
                     self.peers.send_load(&addr, &req).await
                 }
@@ -604,8 +606,8 @@ impl FlightService for ShardNode {
             wire::ACTION_LOAD => {
                 let req: LoadReq = decode(&action.body)?;
                 let _busy = core.admit()?;
-                core.load(req, term).await?;
-                vec![]
+                let added = core.load(req, term).await?;
+                encode_k_payload(&K::Long(added as i64))
             }
             wire::ACTION_MUTATE => {
                 let req: MutateReq = decode(&action.body)?;

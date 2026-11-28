@@ -59,7 +59,7 @@ fn die_half_way(shards: &common::Shards, rows: &str, committed: bool) {
             assert!(matches!(reply, Ok(TxnReply::Prepared(_))), "{reply:?}");
         }
         // a shard holding a change takes no other
-        let refused: KResult<()> = clients[1].load(&load).await;
+        let refused: KResult<K> = clients[1].load(&load).await;
         assert!(refused.unwrap_err().detail.contains("waiting to be committed"));
         let other = clients[1].txn(&TxnReq::Prepare { txid: 8, primary: 0, ops: vec![] }).await;
         assert!(other.unwrap_err().detail.contains("waiting to be committed"));
