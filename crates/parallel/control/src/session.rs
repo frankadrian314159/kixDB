@@ -12,7 +12,7 @@ use kix_shared_ces::wire::{ForwardReply, ForwardReq, Forwarded, LoadMode, LoadRe
 use kixdb::ast::{ColSpec, Expr, QSql, QSqlKind};
 use kixdb::engine::qsql::resolve_col_names;
 use kixdb::engine::{changes, DistMode, Workspace};
-use kixdb::ipc::{decode_k_payload, encode_k_payload, encode_k_stored};
+use kixdb::ipc::{decode_k_payload, encode_k_payload};
 use kixdb::persist::LogOp;
 use kixdb::parser::parse_script;
 use kixdb::sym::{intern, resolve, SymId};
@@ -974,49 +974,36 @@ impl ClusterSession {
             mixed.into_iter().for_each(|c| coerced.vals[c] = coerced.vals[c].clone().into_list());
         }
         let schema = t.schema.concat(&coerced.take(0))?;
-        let known_before = self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).get(&t.name).copied();
         let before = match verb {
-            "insert" => match known_before {
-                Some(n) => n as i64,
-                None => self.inner.rows_of(&t)? as i64,
-            },
+            "insert" => self.inner.rows_of(&t)? as i64,
             _ => 0,
         };
-        let parts = self.inner.split(&t, &coerced)?;
-        let primary_mode = if t.nkeys > 0 { LoadMode::Upsert } else { LoadMode::Append };
-        let table_name = resolve(t.name).to_string();
-        let encoded: Vec<(usize, Vec<u8>, Option<Vec<i64>>)> = parts
-            .into_iter()
-            .enumerate()
-            .filter(|(_, (part, _))| part.nrows() > 0)
-            .map(|(s, (part, ords))| (s, encode_k_stored(&K::Table(Arc::new(part))), ords))
-            .collect();
-        if t.nkeys > 0 && verb == "insert" {
-            // every shard is asked about duplicate keys before any shard changes
-            for (s, ipc_k, _) in &encoded {
-                self.changes.push((
-                    *s,
-                    TxnOp::Load(LoadReq { table: table_name.clone(), mode: LoadMode::CheckInsert, ipc_k: ipc_k.clone(), ords: None }),
-                ));
-            }
-        }
-        for (s, ipc_k, ords) in encoded {
-            self.changes.push((s, TxnOp::Load(LoadReq { table: table_name.clone(), mode: primary_mode, ipc_k, ords })));
+        let known = self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).get(&t.name).copied();
+        // (a shard checks the keys of an insert as it prepares it, so a key that is there stops it on every shard)
+        let mode = match (t.nkeys, verb) {
+            (0, _) => LoadMode::Append,
+            (_, "insert") => LoadMode::Insert,
+            _ => LoadMode::Upsert,
+        };
+        for (s, (part, ords)) in self.inner.split(&t, &coerced)?.into_iter().enumerate().filter(|(_, p)| p.0.nrows() > 0) {
+            let load = LoadReq::new(resolve(t.name), mode, &K::Table(Arc::new(part)), ords);
+            self.changes.push((s, TxnOp::Load(load)));
         }
         // (the first rows may give columns of the schema their types)
         let (name, now) = (t.name, rekey(schema, t.nkeys));
         let alters = !same_table(&now, &t.schema_k());
-        self.commit(alters, move |session, _| match alters {
+        let answers = self.commit(alters, move |session, _| match alters {
             true => session.conn.set_vars(vec![(name, Some(now))]),
             false => Ok(()),
         })?;
-        if verb == "insert" {
-            // (an insert that is made adds every row)
-            self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).insert(t.name, before as usize + coerced.nrows());
-        } else if verb == "upsert" && t.nkeys == 0 {
-            if let Some(n) = known_before {
-                self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).insert(t.name, n + coerced.nrows());
-            }
+        if let Some(n) = known {
+            // (every shard says how many rows it added; each holds all of a replicated table)
+            let counts = answers.iter().filter_map(|k| k.as_i64().ok()).map(|n| n as usize);
+            let added: usize = match t.mode {
+                DistMode::Replicated => counts.take(1).sum(),
+                _ => counts.sum(),
+            };
+            self.inner.rows.lock().unwrap_or_else(|e| e.into_inner()).insert(t.name, n + added);
         }
         self.note(format!("{verb}: {} row(s) split over the shards", coerced.nrows()));
         Ok(match verb {

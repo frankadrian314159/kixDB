@@ -863,11 +863,11 @@ pub(crate) fn group_ids(cols: &[ColVec], nrows: usize) -> Vec<usize> {
         }
         seen.len()
     }
-    // the same with a slot for every pair of a group so far and a key; a slot holds the new group's number plus one
-    fn refine_narrow(ids: &mut [usize], keys: &[u64], groups: usize, lo: u64, span: usize) -> usize {
-        let (mut slots, mut count) = (vec![0usize; groups * span], 0);
+    // number the rows by a slot for each of `len` values of `at`; a slot holds the group's number plus one
+    fn number_slots<T>(ids: &mut [usize], keys: impl Iterator<Item = T>, len: usize, at: impl Fn(usize, T) -> usize) -> usize {
+        let (mut slots, mut count) = (vec![0usize; len], 0);
         for (id, key) in ids.iter_mut().zip(keys) {
-            let slot = &mut slots[*id * span + key.wrapping_sub(lo) as usize];
+            let slot = &mut slots[at(*id, key)];
             if *slot == 0 {
                 count += 1;
                 *slot = count;
@@ -878,61 +878,34 @@ pub(crate) fn group_ids(cols: &[ColVec], nrows: usize) -> Vec<usize> {
     }
     // the rows `of` alone, by the columns' keys
     let number = |keys: &[Cow<'_, [u64]>], of: Range<usize>, ids: &mut [usize]| {
-        let n = of.len();
-        let room = table_room(n);
-        let slices: Vec<&[u64]> = keys.iter().map(|k| &k[of.clone()]).collect();
-        match slices.as_slice() {
-            [k0] => match narrow(k0, room) {
-                Some((lo, span)) => {
-                    ids.fill(0);
-                    refine_narrow(ids, k0, 1, lo, span);
-                }
-                None => number_one(ids, k0.iter().copied()),
-            },
-            [k0, k1] => {
-                if let Some((lo0, span0)) = narrow(k0, room) {
-                    if let Some((lo1, span1)) = narrow(k1, room / span0) {
-                        let (mut slots, mut count) = (vec![0usize; span0 * span1], 0);
-                        for (id, (&a, &b)) in ids.iter_mut().zip(k0.iter().zip(*k1)) {
-                            let slot = &mut slots[(a.wrapping_sub(lo0) as usize) * span1 + (b.wrapping_sub(lo1) as usize)];
-                            if *slot == 0 {
-                                count += 1;
-                                *slot = count;
-                            }
-                            *id = *slot - 1;
-                        }
-                        return;
-                    }
-                }
-                number_one(ids, k0.iter().copied().zip(k1.iter().copied()).map(|(a, b)| [a, b]));
+        let room = table_room(of.len());
+        let keys: Vec<&[u64]> = keys.iter().map(|k| &k[of.clone()]).collect();
+        let spans: Vec<_> = match keys.len() {
+            2 | 3 => keys.iter().map(|k| narrow(k, room)).collect(),
+            _ => vec![],
+        };
+        let at = |key: u64, (lo, _): (u64, usize)| key.wrapping_sub(lo) as usize;
+        // two or three columns are numbered in one pass: by a slot for each combination of their values where those are
+        // few enough, and else by hashing the values together (but three of which only some span few go one at a time)
+        match (keys.as_slice(), spans.as_slice()) {
+            (&[a, b], &[Some(x), Some(y)]) if y.1 <= room / x.1 => {
+                number_slots(ids, a.iter().zip(b), x.1 * y.1, |_, (&a, &b)| at(a, x) * y.1 + at(b, y));
             }
-            [k0, k1, k2] => {
-                if let Some((lo0, span0)) = narrow(k0, room) {
-                    if let Some((lo1, span1)) = narrow(k1, room / span0) {
-                        if let Some((lo2, span2)) = narrow(k2, room / (span0 * span1)) {
-                            let (mut slots, mut count) = (vec![0usize; span0 * span1 * span2], 0);
-                            for (id, ((&a, &b), &c)) in ids.iter_mut().zip(k0.iter().zip(*k1).zip(*k2)) {
-                                let idx = ((a.wrapping_sub(lo0) as usize) * span1 + (b.wrapping_sub(lo1) as usize)) * span2
-                                    + (c.wrapping_sub(lo2) as usize);
-                                let slot = &mut slots[idx];
-                                if *slot == 0 {
-                                    count += 1;
-                                    *slot = count;
-                                }
-                                *id = *slot - 1;
-                            }
-                            return;
-                        }
-                    }
-                }
-                number_one(ids, (0..n).map(|i| [k0[i], k1[i], k2[i]]));
+            (&[a, b, c], &[Some(x), Some(y), Some(z)]) if y.1 <= room / x.1 && z.1 <= room / (x.1 * y.1) => {
+                let rows = a.iter().zip(b).zip(c);
+                number_slots(ids, rows, x.1 * y.1 * z.1, |_, ((&a, &b), &c)| (at(a, x) * y.1 + at(b, y)) * z.1 + at(c, z));
+            }
+            (&[a, b], _) => number_one(ids, a.iter().copied().zip(b.iter().copied())),
+            (&[a, b, c], s) if s.iter().all(Option::is_some) || s.iter().all(Option::is_none) => {
+                number_one(ids, (0..a.len()).map(|i| (a[i], b[i], c[i])))
             }
             _ => {
+                // split the groups made so far by one column after another
                 let mut groups = 1;
                 ids.fill(0);
-                for k in slices {
+                for k in keys {
                     groups = match narrow(k, room / groups.max(1)) {
-                        Some((lo, span)) => refine_narrow(ids, k, groups, lo, span),
+                        Some(x) => number_slots(ids, k.iter(), groups * x.1, |id, &key| id * x.1 + at(key, x)),
                         None => refine(ids, k.iter().copied()),
                     };
                 }

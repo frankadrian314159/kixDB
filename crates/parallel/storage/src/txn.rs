@@ -52,18 +52,25 @@ pub fn check_free(server: &Server, table: &str) -> KResult<()> {
 /// between; one that did not prepare, as after a restart or a change of leader, works them out again.)
 pub type Prepared = std::sync::Mutex<Option<(u64, Changes)>>;
 
-/// What the operations would change, each seeing those before it, and the answers of the mutations.
+/// What the operations would change, each seeing those before it, and the answer of each.
 fn work_out(conn: &mut Connection, ops: &[TxnOp]) -> KResult<(Changes, Vec<Vec<u8>>)> {
     let (mut changes, mut answers): (Changes, _) = (vec![], vec![]);
     for op in ops {
         let new = match op {
-            TxnOp::Load(req) => load_changes(conn, &changes, req)?,
+            TxnOp::Load(req) => {
+                let (new, added) = load_changes(conn, &changes, req)?;
+                answers.push(encode_k_payload(&K::Long(added as i64)));
+                new
+            }
             TxnOp::Mutate(req) => {
                 let (schema, new) = mutation_changes(conn, req)?;
                 answers.push(encode_k_payload(&schema));
                 new
             }
-            TxnOp::Move(req) => move_changes(conn, &changes, req)?,
+            TxnOp::Move(req) => {
+                answers.push(encode_k_payload(&K::Null));
+                move_changes(conn, &changes, req)?
+            }
         };
         for (name, write) in new {
             if changes.iter().any(|c| c.0 == name) {

@@ -351,7 +351,8 @@ gathered.
 ## Writes
 
 * `insert` and `upsert` are split by the distribution columns. Rows take the table's column types as on one server.
-  Duplicate keys of a keyed `insert` are checked on every shard before any shard changes.
+  Each shard checks the keys of its part of a keyed `insert` as it prepares it, so a key that is there already stops
+  the whole `insert`.
 * `update` and `delete` run on every shard when each row (or group, with `by` on the distribution columns) can be handled
   alone and no distribution column changes. They are evaluated on every shard before any applies, so an error changes nothing.
 * Any other change gathers the table, applies it on the control node, and distributes the table again.
@@ -387,7 +388,8 @@ threads, as a [single server does](ipc.md#concurrency). Shard processes on one m
 of its cores unless `RAYON_NUM_THREADS` says otherwise.
 
 The control node remembers how many rows tables have, to plan joins and number inserted rows without asking the shards
-each time.
+each time. The shards answer an `insert` or `upsert` with the number of rows it added, and an `update` leaves the number
+as it was; after a `delete` the shards are asked again.
 
 ## Replication
 

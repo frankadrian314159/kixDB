@@ -318,8 +318,10 @@ impl ShardClient {
         Ok(())
     }
 
-    pub async fn load(&self, req: &LoadReq) -> KResult<()> {
-        self.change(wire::ACTION_LOAD, body(req)?).await.map(|_| ())
+    /// Change a slice by loading rows; returns the number of rows added to it.
+    pub async fn load(&self, req: &LoadReq) -> KResult<K> {
+        let bytes = self.change(wire::ACTION_LOAD, body(req)?).await?;
+        decode_k_payload(&bytes, 0).map(|(k, _)| k)
     }
 
     /// Run an `update` / `delete` on the slice; returns the empty table with the resulting columns.

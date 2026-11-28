@@ -2,7 +2,7 @@
 //!
 //! A query is a `DoGet` whose ticket is a [`Fragment`]; its result streams back as Arrow batches. Everything else is an
 //! action.
-use kixdb::ast::Expr;
+use kixdb::ast::{Expr, QSqlKind};
 use kixdb::ipc::{decode_k_payload, encode_k_stored};
 use kixdb::{KError, K};
 use serde::{Deserialize, Serialize};
@@ -121,10 +121,13 @@ pub enum LoadMode {
     Append,
     /// Upsert the rows into a keyed table (its key columns come first).
     Upsert,
-    /// Fail with `'insert` if a row's key is already in the keyed table; change nothing.
-    CheckInsert,
+    /// Nothing: earlier versions checked an insert's keys with this before upserting its rows, and a shard may still
+    /// hold such a change, checked when it was prepared. (It keeps the places of the modes after it.)
+    Checked,
     /// Remove the table.
     Drop,
+    /// Add the rows to a keyed table; fail with `'insert`, changing nothing, if a row's key is already there.
+    Insert,
 }
 
 /// Change a table slice on a shard.
@@ -176,9 +179,9 @@ impl TxnOp {
         }
     }
 
-    /// Whether it changes anything (a duplicate check only looks).
-    pub fn changes(&self) -> bool {
-        !matches!(self, TxnOp::Load(LoadReq { mode: LoadMode::CheckInsert, .. }))
+    /// Whether it leaves its table with as many rows as before, as an `update` does.
+    pub fn keeps_rows(&self) -> bool {
+        matches!(self, TxnOp::Mutate(MutateReq { query: Expr::Query(q), .. }) if q.kind == QSqlKind::Update)
     }
 }
 
@@ -199,7 +202,8 @@ pub enum TxnReq {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TxnReply {
     Done,
-    /// The answers of the mutations among the operations (IPC-encoded), in order.
+    /// The answer of each operation (IPC-encoded), in order: the schema that an `update` / `delete` gives, or the number
+    /// of rows that a load adds.
     Prepared(Vec<Vec<u8>>),
     Outcome { committed: bool },
     /// The change held, and its primary.
