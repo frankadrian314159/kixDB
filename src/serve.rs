@@ -23,7 +23,7 @@ fn usage() -> ! {
          --insecure-clients  listen beyond this machine without both -u and --force-tls\n\
          --max-queue MB  disconnect a client when more than this waits to be sent to it (default 256; 0: no limit)\n\
          --allow-shell   let q run commands of this machine's shell: then any client can run programs here\n  \
-         --no-sync       disable per-write fsync on WAL appends"
+         --no-sync       disable fsync on WAL appends and on saved tables and values"
     );
     std::process::exit(2)
 }
@@ -82,7 +82,11 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        None => Server::new(),
+        None => {
+            let server = Server::new();
+            server.read_workspace(|ws| ws.host.no_sync.store(!opts.sync_wal, std::sync::atomic::Ordering::Relaxed));
+            server
+        }
     };
 
     let mut ipc_cfg = match auth {

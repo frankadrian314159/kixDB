@@ -139,6 +139,7 @@ impl Server {
     pub fn open_with(dir: impl AsRef<Path>, opts: StorageOptions) -> KResult<Self> {
         let (p, ws) = persist::Persist::open(dir.as_ref(), opts)?;
         *ws.persist.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        ws.host.no_sync.store(!opts.sync_wal, Ordering::Relaxed);
         Ok(Self::around(ws))
     }
 

@@ -20,7 +20,8 @@ rows removed. So an `insert` costs the size of the new rows, an `update` the siz
 a `delete` a few bytes a row it removes. Reordering rows, removing more rows than stay, changing which columns a table
 has, a first assignment, other kinds of value, the first change to a value read from a file and, in a replica of a group
 just made, the first change to a value it held already write the whole value. `kix-serve --no-sync` skips the flush per
-record, at the risk of losing the latest changes in a crash.
+record, at the risk of losing the latest changes in a crash; it also leaves [saved files and
+tables](#what-a-failure-leaves) unflushed.
 
 An `insert` or `upsert` into a global table changes it where it is: it copies no more than the rows it touches (but a
 column that a running query still reads is copied first), and an `upsert` looks once through the keys. It rebuilds the
@@ -52,7 +53,7 @@ strings that is not a table's column is left as it is.
 
 ```q
 `:prices.bin set 1 2 3            / a flat file; get `:prices.bin, or \l prices.bin for the variable prices.bin
-`:ref/ set .Q.en[`:hdb; t]        / a splayed table: .d and one file per column
+`:ref/ set .Q.en[`:hdb; t]        / a splayed table: .d and one file per column (see below)
 \l hdb/ref                        / load a splayed table as the variable ref
 .Q.en[`:hdb; t]                   / t with its symbol columns enumerated from hdb/sym
 .Q.ens[`:hdb; t; `venue]          / from hdb/venue, and the global venue
@@ -64,6 +65,43 @@ strings that is not a table's column is left as it is.
 ([language.md](language.md#enumerations-foreign-keys-and-linked-columns)). So a symbol that is not in the domain cannot
 be put into such a column: `insert` and `upsert` signal `'cast` unless the rows go through `.Q.en` too. (Earlier
 versions returned the table unchanged, and saved plain symbols.)
+
+### A splayed table on disk
+
+```
+ref/
+  .current      the number of the version in use: 1795874400123456
+  .v1795874400123456/    .d (the names of the columns) and one file per column
+  .lock         held by the process that is writing the table
+```
+
+Writing a table (`set`, `.Q.dpft`, `` `:ref/ upsert rows ``, a sort or an amendment of the whole) makes a new version
+beside the one in use, then replaces `.current` by one that names it, and removes the old version. So:
+
+* A query, in this process or another, gets a table's columns in a partition all from one version, without waiting for
+  writers. A process that reads a database that another writes needs no `\l` to see new versions of the partitions it
+  has mounted, also under `.Q.MAP`; it does need one to see new partitions, tables or columns.
+* One process writes a table at a time. Two that each read, change and write the same table can still lose one's change.
+* Each table in each partition changes by itself: a query may find one partition written and the next not yet.
+* A rewrite needs room on the disk for both versions. Windows may keep an old version that a reader has mapped; a later
+  write removes it.
+
+q code names a file of a table by its place in the table's directory, as in `` get `:ref/price `` or
+``` `:ref/.d set `sym`price ```: it is the file of the version in use. Setting one column that way changes that file
+alone, in that version. `key` lists the files of the version in use, and a table is removed by `hdel` of each of them and
+then of the directory.
+
+Tables written by earlier versions of kixdb, with their files in the table's directory, are read as they are and become
+versioned when they are next written whole. **Earlier versions do not find versioned tables**, and other programs that
+open column files must follow `.current`.
+
+#### What a failure leaves
+
+A writer that stops part way (a crash, a power cut, a full disk) leaves the version that was in use, and the next write
+removes what was left of the new one. Every file of a new version is flushed to the disk before `.current` names it,
+and so is a value saved to a file of its own, so that this holds when the machine fails too, as far as the disk and the
+file system keep what they report as written. Text and bytes written by `0:` and `1:`, and items added to a log, are not
+flushed. `kix-serve --no-sync` flushes none of this: a failure of the machine can then leave a damaged table or file.
 
 ### A file by its name
 
@@ -173,7 +211,8 @@ whose partitions belong to it too.
 * `.Q.cn table` counts the rows of each partition shown, from the table's column headers; `.Q.pn` does so for every
   table. `.Q.pd` and `.Q.PD` are the partitions' directories (shown, all), `.Q.P` the segments, and `.Q.qp x` gives
   `1b` for a partitioned table, `0b` for a splayed table and `0` otherwise. `.Q.MAP[]` keeps every mounted partition's
-  column files memory-mapped across queries (with mapped bytes reported in `.Q.w[]` and `\w`).
+  column files memory-mapped across queries (with mapped bytes reported in `.Q.w[]` and `\w`). A query still reads a
+  [versioned table](#a-splayed-table-on-disk)'s `.current` in each partition it visits, to use the newest version.
 
 * Any `where` clause on the partition column prunes partitions (`=`, `<`, `<=`, `>`, `>=`, `in`, `within`), whether it is
   the first clause or appears after other row-wise filters. Leading single-column filters also narrow each partition
@@ -187,7 +226,6 @@ whose partitions belong to it too.
   cached `O(1)` hash, run-range, and inverted indexes. A column keeps `` `g# `` as it is added to (`insert`, `,:`); its
   index is built the second time the column is looked in without having changed.
 * Splayed and partitioned column files are read through read-only OS memory mappings (`Mmap`), extracting only the
-  surviving rows when filtered. A file that is rewritten is replaced by a new one, so a query that is reading the old
-  one is not disturbed, and a query gets each partition's columns as one write of the table left them, all from before
-  it or all from after. This holds within one process: a query may see part of a write that another process is making.
-  (Such a program must also replace mapped files, not overwrite them.)
+  surviving rows when filtered. A file is never rewritten where it is, so a query that is reading it is not disturbed
+  (see [A splayed table on disk](#a-splayed-table-on-disk)). Another program that rewrites mapped files must replace
+  them too.

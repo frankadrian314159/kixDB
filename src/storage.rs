@@ -8,15 +8,16 @@ use crate::ast::Expr;
 use crate::engine::Workspace;
 use crate::error::{KError, KResult};
 use crate::ipc::{decode_k_payload, encode_k_stored};
-use crate::mmap::{replacements, write_file_replacing, Mmap};
+use crate::mmap::{create_dir_synced, replacements, sync_dir, sync_name, write_file_replacing, write_synced, Mmap};
 use crate::sym::{intern, resolve, SymId};
 use crate::types::*;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 const FLAT_MAGIC: [u8; 4] = [0xfe, 0x20, b'K', b'X'];
 const LOG_MAGIC: [u8; 4] = [0xfe, 0x20, b'K', b'L'];
@@ -32,16 +33,13 @@ pub enum PartKind {
 /// The mapped files of a partition's columns, by name.
 pub type ColumnFiles = HashMap<SymId, Arc<Mmap>>;
 
-/// Held to write the files of a splayed table, and shared to map several of them, so that a query never gets some from
-/// before a write and some from after it. (Files are replaced, not overwritten, so mappings stay as they were made.)
-static TABLE_FILES: RwLock<()> = RwLock::new(());
-
 #[derive(Clone, Debug)]
 pub struct PartitionSlice {
     pub part_val: K,
     pub path: PathBuf,
-    /// Persistent memory-mapped column files when `.Q.MAP[]` is enabled, and `replacements()` when they were made.
-    pub mapped: Arc<RwLock<(u64, ColumnFiles)>>,
+    /// Persistent memory-mapped column files when `.Q.MAP[]` is enabled, with `replacements()` when they were made and
+    /// the directory of the table's version that they are from.
+    pub mapped: Arc<RwLock<((u64, PathBuf), ColumnFiles)>>,
 }
 
 impl PartitionSlice {
@@ -121,11 +119,21 @@ pub fn segments(dir: &Path) -> Vec<String> {
 }
 
 fn resolve_fs_path(ws: &Workspace, rel: &str) -> PathBuf {
-    match base_directory(ws) {
+    let path = match base_directory(ws) {
         // (joining an absolute path gives that path)
         Some(base) => base.join(rel),
         None => PathBuf::from(rel),
+    };
+    // (a file named by its place in a table's directory is the one in the version in use)
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) if (name == ".d" || !name.starts_with('.')) && dir.join(CURRENT).exists() => table_files(dir).join(name),
+        _ => path,
     }
+}
+
+/// Whether saved files are to be on the disk when they have been written (not with `--no-sync`).
+pub fn syncs(ws: &Workspace) -> bool {
+    !ws.host.no_sync.load(Ordering::Relaxed)
 }
 
 /// The directory that relative paths are taken from, if it is not the process's: that of `\cd`, else the workspace's.
@@ -172,7 +180,7 @@ fn log_records<'a>(items: impl IntoIterator<Item = &'a K>) -> Vec<u8> {
 
 /// Join `x` to the value that the file holds. A general list that is added to becomes a log, so that what is added
 /// later costs only itself.
-pub fn append_value(path: &Path, x: &K) -> KResult<()> {
+pub fn append_value(path: &Path, x: &K, sync: bool) -> KResult<()> {
     let items: Option<Vec<K>> = match x {
         K::Vector(v) => Some((0..v.len()).map(|i| v.get_atom(i)).collect()),
         K::Dict(_) | K::Table(_) | K::KeyedTable(_) => None,
@@ -183,9 +191,9 @@ pub fn append_value(path: &Path, x: &K) -> KResult<()> {
     }
     match (read_flat_k(path)?, items) {
         (K::Vector(ColVec::General(_, held)), Some(items)) => {
-            Ok(write_file_replacing(path, &[LOG_MAGIC.to_vec(), log_records(held.iter().chain(&items))].concat())?)
+            Ok(write_file_replacing(path, &[LOG_MAGIC.to_vec(), log_records(held.iter().chain(&items))].concat(), sync)?)
         }
-        (held, _) => write_flat_k(path, &crate::engine::ops::eval_binary_prim(",", &held, x)?),
+        (held, _) => write_flat_k(path, &crate::engine::ops::eval_binary_prim(",", &held, x)?, sync),
     }
 }
 
@@ -243,15 +251,19 @@ pub fn read_bytes(ws: &Workspace, x: &K) -> KResult<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn write_flat_k(path: &Path, val: &K) -> KResult<()> {
-    create_parent(path)?;
+pub fn write_flat_k(path: &Path, val: &K, sync: bool) -> KResult<()> {
+    path.parent().map_or(Ok(()), |dir| create_dir_synced(dir, sync))?;
+    Ok(write_file_replacing(path, &flat_bytes(val), sync)?)
+}
+
+/// A value as the contents of a file.
+fn flat_bytes(val: &K) -> Vec<u8> {
     let payload = encode_k_stored(val);
     let mut buf = Vec::with_capacity(8 + payload.len());
     buf.extend_from_slice(&FLAT_MAGIC);
     buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     buf.extend_from_slice(&payload);
-    write_file_replacing(path, &buf)?;
-    Ok(())
+    buf
 }
 
 fn decode_flat_bytes(buf: &[u8], path: &Path) -> KResult<K> {
@@ -440,16 +452,16 @@ pub fn read_flat_k(path: &Path) -> KResult<K> {
 /// Save a `K` value to `:path`: splayed if `rel` ends with `/` or a splayed table is there already.
 pub fn save_path(ws: &Workspace, rel: &str, val: &K) -> KResult<()> {
     let path = resolve_fs_path(ws, rel.trim_end_matches(['/', '\\']));
-    let is_splay = rel.ends_with('/') || rel.ends_with('\\') || path.join(".d").exists();
+    let is_splay = rel.ends_with('/') || rel.ends_with('\\') || is_splayed(&path);
     if is_splay {
         let flip = match val {
             K::Table(t) => (**t).clone(),
             K::KeyedTable(kt) => kt.unkey(),
             _ => return Err(KError::ty("splayed path (trailing '/') requires a table")),
         };
-        write_splayed_table(&path, &flip)
+        write_splayed_table(&path, &flip, syncs(ws))
     } else {
-        write_flat_k(&path, val)
+        write_flat_k(&path, val, syncs(ws))
     }
 }
 
@@ -459,7 +471,7 @@ pub fn load_path(ws: &Workspace, rel: &str) -> KResult<K> {
 
 /// The splayed table or the value at `path`.
 pub fn load_file(path: &Path) -> KResult<K> {
-    if path.is_dir() && path.join(".d").exists() {
+    if is_splayed(path) {
         let flip = read_splayed_table(path, None)?;
         Ok(K::Table(Arc::new(flip)))
     } else {
@@ -467,37 +479,145 @@ pub fn load_file(path: &Path) -> KResult<K> {
     }
 }
 
-pub fn write_splayed_table(dir: &Path, flip: &Flip) -> KResult<()> {
-    fs::create_dir_all(dir)?;
-    let _files = TABLE_FILES.write().unwrap_or_else(|e| e.into_inner());
-    let d_vec = K::Vector(ColVec::Sym(Attr::None, Arc::new(flip.cols.clone())));
-    write_flat_k(&dir.join(".d"), &d_vec)?;
-    for (col_sym, col_vec) in flip.cols.iter().zip(&flip.vals) {
-        let col_name = resolve(*col_sym);
-        write_flat_k(&dir.join(col_name), &K::Vector(col_vec.clone()))?;
+// ----- Splayed tables -------------------------------------------------------
+//
+// A table's directory holds the files of each version of it in a directory of their own (`.v` and a number) and the
+// number of the version in use in `.current`. The files of a version do not change once it is in use, except one at a
+// time. Earlier versions of kixdb kept the files in the table's directory, and those are still read.
+
+/// The file in a table's directory that says which version of the table is in use.
+const CURRENT: &str = ".current";
+
+/// The number of the version in use of the table at `dir`; `None` if it keeps no versions.
+fn version(dir: &Path) -> Option<u64> {
+    // (Windows may refuse to open a file in the moment when another takes its place)
+    let mut text = [0u8; 24];
+    for _ in 0..1000 {
+        match fs::File::open(dir.join(CURRENT)).and_then(|mut f| f.read(&mut text)) {
+            Ok(length) => return std::str::from_utf8(&text[..length]).ok()?.trim().parse().ok(),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => std::thread::sleep(Duration::from_millis(1)),
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// The directory that holds the files of the table at `dir`.
+pub fn table_files(dir: &Path) -> PathBuf {
+    version(dir).map_or_else(|| dir.to_path_buf(), |n| dir.join(format!(".v{n}")))
+}
+
+/// Whether `dir` holds a splayed table. (`.d` is looked for first: a table gets a `.current` before it loses that.)
+pub fn is_splayed(dir: &Path) -> bool {
+    dir.join(".d").exists() || dir.join(CURRENT).exists()
+}
+
+/// What `read` makes of the files of the table at `dir`. It reads again if it fails while a write changes the version,
+/// which removes the files of the one before.
+fn on_version<T>(dir: &Path, mut read: impl FnMut(&Path) -> KResult<T>) -> KResult<T> {
+    loop {
+        let files = table_files(dir);
+        match read(&files) {
+            Err(_) if table_files(dir) != files => {}
+            done => return done,
+        }
+    }
+}
+
+/// The columns that the `.d` in `files` lists.
+fn listed_columns(files: &Path) -> KResult<Vec<SymId>> {
+    match read_flat_k(&files.join(".d"))? {
+        K::Vector(ColVec::Sym(_, cols)) => Ok((*cols).clone()),
+        _ => Err(KError::io("corrupt splayed .d file")),
+    }
+}
+
+/// The columns of the splayed table at `dir`.
+pub fn table_columns(dir: &Path) -> KResult<Vec<SymId>> {
+    on_version(dir, listed_columns)
+}
+
+/// Write `flip` as the splayed table at `dir`: every file of a new version, which `.current` is then made to name, after
+/// which other versions are removed. A reader, or a failure part way, finds one version or the other whole. With `sync`
+/// the new files are on the disk before they are named, so that this holds when the machine fails too.
+pub fn write_splayed_table(dir: &Path, flip: &Flip, sync: bool) -> KResult<()> {
+    create_dir_synced(dir, sync)?;
+    // (one writer of a table at a time, in this process and others)
+    let writer = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
+    writer.lock()?;
+    // (the time in microseconds, so that a number is not used again, even for a table that is removed and made anew)
+    let now = UNIX_EPOCH.elapsed().map_or(0, |t| t.as_micros() as u64);
+    let next = version(dir).map_or(now, |n| now.max(n + 1));
+    let files = dir.join(format!(".v{next}"));
+    // (a writer that failed may have left a part of it)
+    if files.exists() {
+        fs::remove_dir_all(&files)?;
+    }
+    fs::create_dir(&files)?;
+    let names = K::Vector(ColVec::Sym(Attr::None, Arc::new(flip.cols.clone())));
+    write_synced(&files.join(".d"), &flat_bytes(&names), sync)?;
+    for (&name, column) in flip.cols.iter().zip(&flip.vals) {
+        write_synced(&files.join(resolve(name)), &flat_bytes(&K::Vector(column.clone())), sync)?;
+    }
+    if sync {
+        sync_dir(&files)?;
+    }
+    name_version(dir, next, sync)?;
+    remove_old_versions(dir, &files);
+    Ok(())
+}
+
+/// Make `.current` name the version `n`: a new file takes its place in one step.
+fn name_version(dir: &Path, n: u64, sync: bool) -> io::Result<()> {
+    let (new, current) = (dir.join(".current.new"), dir.join(CURRENT));
+    write_synced(&new, n.to_string().as_bytes(), sync)?;
+    // (Windows refuses while a reader has the old file open, which is not for long)
+    let mut tries = 0;
+    while let Err(e) = fs::rename(&new, &current) {
+        tries += 1;
+        if !cfg!(windows) || tries == 1000 {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if sync {
+        sync_name(&current)?;
     }
     Ok(())
 }
 
-pub fn read_splayed_table(dir: &Path, needed_cols: Option<&[SymId]>) -> KResult<Flip> {
-    let d_k = read_flat_k(&dir.join(".d"))?;
-    let K::Vector(ColVec::Sym(_, all_cols)) = d_k else {
-        return Err(KError::io("corrupt splayed .d file"));
-    };
-    let cols_to_read: Vec<SymId> = match needed_cols {
-        Some(req) => all_cols.iter().copied().filter(|c| req.contains(c)).collect(),
-        None => (*all_cols).clone(),
-    };
-    let mut vals = Vec::with_capacity(cols_to_read.len());
-    for &c in &cols_to_read {
-        let ck = read_flat_k(&dir.join(resolve(c)))?;
-        let K::Vector(mut cv) = ck else {
-            return Err(KError::io(format!("corrupt splayed column '{}'", resolve(c))));
-        };
-        cv.pack();
-        vals.push(cv);
+/// Remove what `.current` no longer names: other versions, and the files of a table that an earlier version of kixdb
+/// wrote. What cannot be removed (Windows may keep files that a reader has mapped) goes with a later write.
+fn remove_old_versions(dir: &Path, live: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".v") && entry.path() != live {
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
-    Flip::new(cols_to_read, vals)
+    if let Ok(cols) = listed_columns(dir) {
+        let left = cols.iter().map(|&c| dir.join(resolve(c))).filter(|f| fs::remove_file(f).is_err() && f.exists()).count();
+        // (the list goes last, for a later write to find what is left)
+        if left == 0 {
+            let _ = fs::remove_file(dir.join(".d"));
+        }
+    }
+}
+
+pub fn read_splayed_table(dir: &Path, needed_cols: Option<&[SymId]>) -> KResult<Flip> {
+    on_version(dir, |files| {
+        let mut cols_to_read = listed_columns(files)?;
+        cols_to_read.retain(|c| needed_cols.is_none_or(|req| req.contains(c)));
+        let mut vals = Vec::with_capacity(cols_to_read.len());
+        for &c in &cols_to_read {
+            let ck = read_flat_k(&files.join(resolve(c)))?;
+            let K::Vector(mut cv) = ck else {
+                return Err(KError::io(format!("corrupt splayed column '{}'", resolve(c))));
+            };
+            cv.pack();
+            vals.push(cv);
+        }
+        Flip::new(cols_to_read, vals)
+    })
 }
 
 /// Mount an HDB directory (`\l dir`): loads flat files, splayed tables, and partitioned (`YYYY.MM.DD/...`) tables!
@@ -518,7 +638,7 @@ pub fn mount_hdb_dir(ws: &mut Workspace, dir: &Path) -> KResult<Vec<SymId>> {
             continue;
         }
         if path.is_dir() {
-            if parse_partition_dir_name(&fname).is_none() && path.join(".d").exists() {
+            if parse_partition_dir_name(&fname).is_none() && is_splayed(&path) {
                 // Top-level splayed table!
                 let flip = read_splayed_table(&path, None)?;
                 let sym = intern(&fname);
@@ -540,10 +660,9 @@ pub fn mount_hdb_dir(ws: &mut Workspace, dir: &Path) -> KResult<Vec<SymId>> {
         for sub in fs::read_dir(&pdir)? {
             let sub = sub?;
             let spath = sub.path();
-            if spath.is_dir() && spath.join(".d").exists() {
+            if is_splayed(&spath) {
                 let tname = intern(&sub.file_name().to_string_lossy());
-                let d_k = read_flat_k(&spath.join(".d"))?;
-                let K::Vector(ColVec::Sym(_, s_cols)) = d_k else { continue };
+                let s_cols = table_columns(&spath)?;
                 let pt = by_table.entry(tname).or_insert_with(|| PartitionedTable {
                     name: tname,
                     part_col: pcol,
@@ -606,23 +725,24 @@ fn empty_part_col(kind: &PartKind) -> ColVec {
     }
 }
 
-/// Map (and optionally cache under `.Q.MAP[]`) a column file or `.d` of `slice`, returning `None` if absent on disk.
-pub fn slice_column_mmap(pt: &PartitionedTable, slice: &PartitionSlice, col: SymId) -> KResult<Option<Arc<Mmap>>> {
-    let now = replacements();
+/// Map (and keep, under `.Q.MAP[]`) the file of `col` in the directory `files` of `slice`'s table, returning `None`
+/// if it is not there.
+fn column_mmap(pt: &PartitionedTable, slice: &PartitionSlice, files: &Path, col: SymId) -> KResult<Option<Arc<Mmap>>> {
+    let from = (replacements(), files.to_path_buf());
     let held = slice.mapped.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = held.1.get(&col).filter(|_| held.0 == now) {
+    if let Some(m) = held.1.get(&col).filter(|_| held.0 == from) {
         return Ok(Some(m.clone()));
     }
     drop(held);
-    let file = slice.path.join(resolve(col));
+    let file = files.join(resolve(col));
     if !file.exists() {
         return Ok(None);
     }
     let m = Arc::new(Mmap::open(&file)?);
     if pt.keep_mapped.load(Ordering::Relaxed) {
         let mut held = slice.mapped.write().unwrap_or_else(|e| e.into_inner());
-        if held.0 != now {
-            *held = (now, ColumnFiles::new());
+        if held.0 != from {
+            *held = (from, ColumnFiles::new());
         }
         held.1.insert(col, m.clone());
     }
@@ -632,13 +752,8 @@ pub fn slice_column_mmap(pt: &PartitionedTable, slice: &PartitionSlice, col: Sym
 /// Map and cache every `.d` and column file of `pt` in memory (`.Q.MAP[]`).
 pub fn map_partitioned_table(pt: &PartitionedTable) -> KResult<()> {
     pt.keep_mapped.store(true, Ordering::SeqCst);
-    let d_sym = intern(".d");
     for slice in pt.slices.iter().chain(&pt.hidden) {
-        let Some(d_mmap) = slice_column_mmap(pt, slice, d_sym)? else { continue };
-        let K::Vector(ColVec::Sym(_, cols)) = decode_flat_bytes(&d_mmap, &slice.path.join(".d"))? else { continue };
-        for &c in cols.iter() {
-            let _ = slice_column_mmap(pt, slice, c)?;
-        }
+        open_slice(pt, slice, pt.cols.get(1..).unwrap_or_default())?;
     }
     Ok(())
 }
@@ -648,16 +763,24 @@ pub fn slice_row_count(pt: &PartitionedTable, slice: &PartitionSlice) -> KResult
     Ok(open_slice(pt, slice, &[])?.map_or(0, |(rows, _)| rows))
 }
 
-/// What a query reads of a partition: its row count, and the files of those of `cols` that it has, all as one write left
-/// them. `None` if the partition lacks the table.
+/// What a query reads of a partition: its row count, and the files of those of `cols` that it has, all from one version
+/// of the table. `None` if the partition lacks the table.
 fn open_slice(pt: &PartitionedTable, slice: &PartitionSlice, cols: &[SymId]) -> KResult<Option<(usize, ColumnFiles)>> {
-    let _files = TABLE_FILES.read().unwrap_or_else(|e| e.into_inner());
-    let Some(d_mmap) = slice_column_mmap(pt, slice, intern(".d"))? else {
-        return Ok(None);
+    on_version(&slice.path, |dir| open_files(pt, slice, dir, cols))
+}
+
+fn open_files(pt: &PartitionedTable, slice: &PartitionSlice, dir: &Path, cols: &[SymId]) -> KResult<Option<(usize, ColumnFiles)>> {
+    // (what is not found may have been removed by a write since `dir` was read; what is found is all of one version)
+    let unwritten = || match table_files(&slice.path) == dir {
+        true => Ok(()),
+        false => Err(KError::io("the table was written while it was read")),
+    };
+    let Some(d_mmap) = column_mmap(pt, slice, dir, intern(".d"))? else {
+        return unwritten().map(|()| None);
     };
     let mut files = ColumnFiles::new();
     for &c in cols {
-        if let Some(m) = slice_column_mmap(pt, slice, c)? {
+        if let Some(m) = column_mmap(pt, slice, dir, c)? {
             files.insert(c, m);
         }
     }
@@ -665,9 +788,12 @@ fn open_slice(pt: &PartitionedTable, slice: &PartitionSlice, cols: &[SymId]) -> 
         return Err(KError::io("corrupt splayed .d file"));
     };
     let first = match held.first() {
-        Some(&c) => slice_column_mmap(pt, slice, c)?.map(|m| (c, m)),
+        Some(&c) => column_mmap(pt, slice, dir, c)?.map(|m| (c, m)),
         None => None,
     };
+    if first.is_none() || !cols.iter().all(|c| files.contains_key(c)) {
+        unwritten()?;
+    }
     let rows = first.map_or(Ok(0), |(c, m)| peek_flat_vec_header(&m, &slice.path.join(resolve(c))).map(|h| h.3))?;
     Ok(Some((rows, files)))
 }
@@ -706,7 +832,7 @@ fn read_schema_col(buf: &[u8], path: &Path) -> KResult<ColVec> {
 /// Read the 0-row schema `Flip` of `pt` (including `pt.part_col` first, or `include_part_col == false` for `.Q.vp`) without loading column data.
 pub fn partitioned_schema_flip(pt: &PartitionedTable, vp_proto: Option<&Flip>, include_part_col: bool) -> KResult<Flip> {
     let on_disk = pt.cols.get(1..).unwrap_or_default();
-    let sample = pt.slices.iter().rev().chain(pt.hidden.iter().rev()).find(|s| s.path.join(".d").exists());
+    let sample = pt.slices.iter().rev().chain(pt.hidden.iter().rev()).find(|s| is_splayed(&s.path));
     let opened = sample.map(|s| open_slice(pt, s, on_disk)).transpose()?.flatten();
     let mut cols = Vec::with_capacity(pt.cols.len());
     let mut vals = Vec::with_capacity(pt.cols.len());
@@ -787,7 +913,7 @@ pub fn load_partitioned_filtered(
         let mut counts = Vec::with_capacity(selected_slices.len());
         let mut total = 0usize;
         for slice in &selected_slices {
-            if !slice.path.join(".d").exists() && vp_proto.is_none() {
+            if !is_splayed(&slice.path) && vp_proto.is_none() {
                 return Err(KError::io(format!("missing partition slice '{}'", slice.path.display())));
             }
             let n = slice_row_count(pt, slice)?;
@@ -1153,7 +1279,7 @@ pub fn hcount(ws: &Workspace, x: &K) -> KResult<K> {
 
 fn write_file(path: &Path, bytes: &[u8]) -> KResult<()> {
     create_parent(path)?;
-    Ok(write_file_replacing(path, bytes)?)
+    Ok(write_file_replacing(path, bytes, false)?)
 }
 
 pub fn one_colon(ws: &Workspace, lhs: &K, rhs: &K) -> KResult<K> {

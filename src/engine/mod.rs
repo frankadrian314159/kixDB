@@ -179,6 +179,8 @@ pub struct Host {
     pub calendar: Mutex<ops::Calendar>,
     /// The seed that `\S` set and what draws from it; without one, `?` draws differently on every run.
     pub random: Mutex<Option<(i32, rand::rngs::StdRng)>>,
+    /// Set by `--no-sync`: saved files are not flushed to the disk.
+    pub no_sync: AtomicBool,
     /// Set on a cluster's control node, which does not make the callbacks in `NOT_ON_A_CLUSTER`.
     pub cluster: AtomicBool,
 }
@@ -502,7 +504,7 @@ impl<'a> Engine<'a> {
                 let target = self.eval_step(inner)?;
                 if matches!(&target, K::Sym(s) if resolve(*s).starts_with(':')) {
                     let p = storage::path_of(self.ws, &target)?;
-                    if p.is_dir() && p.join(".d").exists() {
+                    if storage::is_splayed(&p) {
                         return Ok(K::Bool(false));
                     }
                 }
@@ -2669,7 +2671,7 @@ impl<'a> Engine<'a> {
                 // (in the workspace's directory, else in the process's)
                 let held = storage::path_of(self.ws, &K::sym(arg))?;
                 let p = if held.exists() { held } else { PathBuf::from(arg) };
-                if p.is_dir() && !p.join(".d").exists() {
+                if p.is_dir() && !storage::is_splayed(&p) {
                     // the tables mounted take the place of variables of their names; `.Q.vp` starts fresh
                     let mounted = storage::mount_hdb_dir(self.ws, &p)?;
                     let mut replaced: Vec<_> = mounted.into_iter().filter(|t| self.ws.vars.contains_key(t)).map(|t| (t, None)).collect();

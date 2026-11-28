@@ -132,11 +132,11 @@ fn text_bytes(x: &K, ended: bool) -> KResult<Vec<u8>> {
 }
 
 /// Add `x` to the end of the file: as lines of text, as items of the list the file holds, or as bytes.
-fn append(path: &Path, x: &K, text: bool) -> KResult<()> {
+fn append(path: &Path, x: &K, text: bool, sync: bool) -> KResult<()> {
     let bytes = if text {
         text_bytes(x, true)?
     } else if storage::holds_value(path) {
-        return storage::append_value(path, x);
+        return storage::append_value(path, x, sync);
     } else {
         raw_bytes(x)?
     };
@@ -222,7 +222,7 @@ impl Engine<'_> {
         match held {
             Some(Handle::Server(server)) if x == K::Null && h > 0 => locked(&server).receive(),
             _ if h < 0 && x == K::Null => Ok(K::Null),
-            Some(Handle::File(path)) => append(&path, &x.unpacked(), h < 0).map(|_| K::Int(h)),
+            Some(Handle::File(path)) => append(&path, &x.unpacked(), h < 0, storage::syncs(self.ws)).map(|_| K::Int(h)),
             Some(Handle::Server(server)) if h > 0 => locked(&server).query_k(&x),
             Some(Handle::Server(server)) => locked(&server).send_async_k(&x).map(|_| K::Null),
             None if h > 0 => Err(KError::nyi("a synchronous call to a client (send to it with neg)")),
@@ -337,7 +337,7 @@ impl Engine<'_> {
     pub(crate) fn key_of_path(&mut self, x: &K) -> KResult<K> {
         let path = storage::path_of(self.ws, x)?;
         if path.is_dir() {
-            let mut names = fs::read_dir(path)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<KResult<Vec<_>>>()?;
+            let mut names = fs::read_dir(storage::table_files(&path))?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<KResult<Vec<_>>>()?;
             names.sort();
             return Ok(symbols(names.iter().map(|n| intern(n))));
         }
@@ -349,7 +349,13 @@ impl Engine<'_> {
         self.ws.writable()?;
         let path = storage::path_of(self.ws, x)?;
         if path.is_dir() {
-            fs::remove_dir(path)?;
+            // (a table whose files have all been removed goes with the rest of its directory)
+            let files = storage::table_files(&path);
+            if files != path && fs::read_dir(files)?.next().is_none() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_dir(path)?;
+            }
         } else {
             fs::remove_file(path)?;
         }
@@ -401,7 +407,7 @@ impl Engine<'_> {
     pub(crate) fn load(&mut self, x: &K) -> KResult<K> {
         let path = storage::path_of(self.ws, x)?;
         let name = path.file_name().map(|n| intern(&n.to_string_lossy())).ok_or_else(|| KError::domain("load needs a file name"))?;
-        let is_splayed = path.is_dir() && path.join(".d").exists();
+        let is_splayed = storage::is_splayed(&path);
         // (the path already starts from the workspace's directory)
         let value = storage::load_file(&path)?;
         self.set_global(name, value)?;

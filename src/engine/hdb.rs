@@ -69,7 +69,7 @@ impl Engine<'_> {
             _ => return Err(KError::ty(".Q.en takes a table")),
         };
         let list = symbols(list);
-        storage::write_flat_k(&file, &list)?;
+        storage::write_flat_k(&file, &list, storage::syncs(self.ws))?;
         self.set_globals(vec![(domain, Some(list))])?;
         Ok(made)
     }
@@ -120,7 +120,7 @@ impl Engine<'_> {
                 }
             }
         }
-        storage::write_splayed_table(&place, &written)?;
+        storage::write_splayed_table(&place, &written, storage::syncs(self.ws))?;
         Ok(name)
     }
 
@@ -246,12 +246,11 @@ impl Engine<'_> {
             let mut missing = allow_missing_tables;
             if !missing {
                 for s in pt.slices.iter().chain(&pt.hidden) {
-                    let d_path = s.path.join(".d");
-                    if !d_path.exists() {
+                    if !storage::is_splayed(&s.path) {
                         missing = true;
                         break;
                     }
-                    if let Ok(K::Vector(ColVec::Sym(_, cols))) = storage::read_flat_k(&d_path) {
+                    if let Ok(cols) = storage::table_columns(&s.path) {
                         if on_disk.iter().any(|c| !cols.contains(c)) {
                             missing = true;
                             break;
@@ -278,7 +277,7 @@ impl Engine<'_> {
         let mut templates = Vec::new();
         for entry in fs::read_dir(&last.3)? {
             let path = entry?.path();
-            if path.join(".d").exists() {
+            if storage::is_splayed(&path) {
                 let table = storage::read_splayed_table(&path, None)?;
                 let empty = Flip { cols: table.cols, vals: table.vals.iter().map(|v| v.take(0)).collect() };
                 templates.push((path.file_name().map(|n| n.to_os_string()).unwrap_or_default(), empty));
@@ -286,9 +285,9 @@ impl Engine<'_> {
         }
         let mut report = Vec::with_capacity(partitions.len());
         for (_, _, _, partition) in &partitions {
-            let lacking: Vec<_> = templates.iter().filter(|t| !partition.join(&t.0).join(".d").exists()).collect();
+            let lacking: Vec<_> = templates.iter().filter(|t| !storage::is_splayed(&partition.join(&t.0))).collect();
             for (name, empty) in &lacking {
-                storage::write_splayed_table(&partition.join(name), empty)?;
+                storage::write_splayed_table(&partition.join(name), empty, storage::syncs(self.ws))?;
             }
             let filled = intern(&format!(":{}", partition.display()));
             report.push(if lacking.is_empty() { general(vec![]) } else { symbols(vec![filled]) });
