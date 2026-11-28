@@ -130,7 +130,7 @@ fn partitioned_queries_load_only_the_columns_they_name() {
         c.eval(&format!(".Q.dpft[`:{hdb}; 2026.11.24; `sym; `t]")).unwrap();
     }
     // damage a column: queries that do not name it still work, those that do fail
-    std::fs::write(tmp.path().join("2026.11.24/t/px"), b"damaged").unwrap();
+    std::fs::write(kixdb::storage::table_files(&tmp.path().join("2026.11.24/t")).join("px"), b"damaged").unwrap();
     let srv = Server::new();
     let mut c = srv.connect();
     c.eval(&format!("\\l {hdb}")).unwrap();
@@ -153,7 +153,7 @@ fn year_partitions_and_non_leading_where_pruning() {
         c.eval(&format!(".Q.dpft[`:{hdb}; 2026i; `sym; `yt]")).unwrap();
     }
     // Corrupt 2025 partition's `v` column: a query whose SECOND `where` clause prunes to `year = 2026` must not touch 2025!
-    std::fs::write(tmp.path().join("2025/yt/v"), b"corrupt").unwrap();
+    std::fs::write(kixdb::storage::table_files(&tmp.path().join("2025/yt")).join("v"), b"corrupt").unwrap();
     let srv = Server::new();
     let mut c = srv.connect();
     c.eval(&format!("\\l {hdb}")).unwrap();

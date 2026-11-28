@@ -1,8 +1,8 @@
 //! Cross-platform read-only file memory mapping (`Mmap`), with `FILE_SHARE_DELETE` on Windows so mapped files can be
-//! replaced atomically while concurrent snapshot readers finish.
+//! replaced atomically while concurrent snapshot readers finish; and writing files so that they outlast a failure.
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::ops::Deref;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -160,10 +160,44 @@ pub fn replacements() -> u64 {
     REPLACE_SEQ.load(Ordering::SeqCst)
 }
 
+/// Write a new file, and put it on the disk if `sync`.
+pub fn write_synced(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(data)?;
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Put on the disk what a directory lists. (Windows has no such call: `sync_name` flushes what was renamed there.)
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Put on the disk that `path` names the file just renamed to it.
+pub fn sync_name(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+/// Make `dir` and the directories it is in, where they are not there, and if `sync` put their names on the disk.
+pub fn create_dir_synced(dir: &Path, sync: bool) -> io::Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
+    fs::create_dir_all(dir)?;
+    if sync {
+        missing.iter().rev().try_for_each(|d| d.parent().map_or(Ok(()), sync_dir))?;
+    }
+    Ok(())
+}
+
 /// Give `path` the contents `data` without changing a file that readers may have mapped: a new file is written beside it
 /// and renamed over it. (A mapped file that is overwritten shows its readers the new bytes, and one that is shortened
-/// crashes them on Unix.)
-pub fn write_file_replacing(path: &Path, data: &[u8]) -> io::Result<()> {
+/// crashes them on Unix.) With `sync` the contents are on the disk when this returns.
+pub fn write_file_replacing(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
     // (a link is followed; a read-only file, a pipe or a device is written to as it is)
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let old = fs::metadata(&path).ok();
@@ -175,7 +209,7 @@ pub fn write_file_replacing(path: &Path, data: &[u8]) -> io::Result<()> {
         path.with_file_name(format!(".{name}.kix_{kind}_{}_{seq}", std::process::id()))
     };
     let new = beside("new");
-    let written = fs::write(&new, data)
+    let written = write_synced(&new, data, sync)
         .and_then(|()| old.map_or(Ok(()), |m| fs::set_permissions(&new, m.permissions())))
         .and_then(|()| {
             fs::rename(&new, &path).or_else(|e| {
@@ -197,5 +231,9 @@ pub fn write_file_replacing(path: &Path, data: &[u8]) -> io::Result<()> {
         Ok(()) => _ = REPLACE_SEQ.fetch_add(1, Ordering::SeqCst),
         Err(_) => _ = fs::remove_file(&new),
     }
-    written
+    written?;
+    if sync {
+        sync_name(&path)?;
+    }
+    Ok(())
 }
