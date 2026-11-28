@@ -4,7 +4,7 @@
 //! on the control node from pushed parts). Otherwise it takes the cluster to itself: inserts, upserts, updates and
 //! deletes are split over the shards where that is exact, and everything else runs on the mirror engine over the tables
 //! it names, gathered from the shards; tables that changed are distributed again.
-use crate::catalog::{column_type, is_distributed, is_table, rekey, schema_of, unkey, with_attrs, Names, Table};
+use crate::catalog::{column_type, rekey, schema_of, unkey, with_attrs, Names, Table};
 use crate::exec::{augmented, in_order};
 use crate::plan::{distinct_query, has_adverb, has_query, is_constant, rowwise, scan_filters, Kind, Layout, Planner, Push};
 use crate::Inner;
@@ -33,10 +33,6 @@ pub struct ClusterSession {
     refused: bool,
     /// While a statement runs on a private copy of the mirror: the copy as the mirror last took it.
     before: Option<Workspace>,
-    /// Tables created or replaced locally during a multi-statement script, distributed together when flushed.
-    staged: Vec<SymId>,
-    /// Which `staged` tables were already distributed on the shards before this script replaced them.
-    staged_was_dist: BTreeSet<SymId>,
     /// Exact row counts of tables queued by `distribute` for the next `commit`.
     counted_loads: Vec<(SymId, usize)>,
 }
@@ -112,17 +108,7 @@ struct Mutation {
 impl ClusterSession {
     pub(crate) fn new(inner: Arc<Inner>) -> ClusterSession {
         let conn = inner.mirror.connect_internal();
-        ClusterSession {
-            inner,
-            conn,
-            plan: vec![],
-            changes: vec![],
-            refused: false,
-            before: None,
-            staged: vec![],
-            staged_was_dist: BTreeSet::new(),
-            counted_loads: vec![],
-        }
+        ClusterSession { inner, conn, plan: vec![], changes: vec![], refused: false, before: None, counted_loads: vec![] }
     }
 
     /// How the statements of the last request ran.
@@ -198,9 +184,10 @@ impl ClusterSession {
         if let Some(r) = self.command(code) {
             return r;
         }
-        let statements = cached.unwrap_or_else(|| parse_script(code))?;
         let mut last = K::Null;
-        self.run_script(&statements, |_, v| last = v)?;
+        for s in cached.unwrap_or_else(|| parse_script(code))? {
+            last = self.statement(&s)?;
+        }
         Ok(last)
     }
 
@@ -219,13 +206,15 @@ impl ClusterSession {
         let mut events = vec![];
         match cached.unwrap_or_else(|| parse_script(code)) {
             Ok(statements) => {
-                let res = self.run_script(&statements, |s, v| {
-                    if !matches!(v, K::Null) && !matches!(s, Expr::Assign { .. }) {
-                        events.push(show(v));
+                for s in statements {
+                    match self.statement(&s) {
+                        Ok(v) if matches!(v, K::Null) || matches!(s, Expr::Assign { .. }) => {}
+                        Ok(v) => events.push(show(v)),
+                        Err(e) => {
+                            events.push(Event::Error(e));
+                            break;
+                        }
                     }
-                });
-                if let Err(e) = res {
-                    events.push(Event::Error(e));
                 }
             }
             Err(e) => events.push(Event::Error(e)),
@@ -267,7 +256,7 @@ impl ClusterSession {
     }
 
     fn names(&self) -> Names<'_> {
-        Names { mirror: self.conn.server(), ns: self.conn.current_namespace(), local: &self.staged }
+        Names { mirror: self.conn.server(), ns: self.conn.current_namespace() }
     }
 
     fn note(&mut self, how: impl Into<String>) {
@@ -366,178 +355,20 @@ impl ClusterSession {
     // ----- Statements ---------------------------------------------------------
 
     fn statement(&mut self, e: &Expr) -> KResult<K> {
-        let mut out = K::Null;
-        self.run_script(std::slice::from_ref(e), |_, v| out = v)?;
-        Ok(out)
-    }
-
-    /// Run `statements` in order: leading pure distributed reads share the read gate, and once a statement writes (or reads
-    /// local state), the remaining statements share one private copy, keeping intermediate tables in memory until needed on
-    /// the shards or at the end of the batch.
-    fn run_script(&mut self, statements: &[Expr], mut on_ok: impl FnMut(&Expr, K)) -> KResult<()> {
-        if statements.is_empty() {
-            return Ok(());
-        }
         let inner = self.inner.clone();
         inner.settle()?;
-        let mut idx = 0;
-        while idx < statements.len() {
-            let s = &statements[idx];
-            let v = {
-                let _shared = inner.gate.read().unwrap_or_else(|e| e.into_inner());
-                self.read(s)?
-            };
-            match v {
-                Some(v) => {
-                    on_ok(s, v);
-                    idx += 1;
-                }
-                None => break,
+        {
+            let _shared = inner.gate.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = self.read(e)? {
+                return Ok(v);
             }
-        }
-        if idx >= statements.len() {
-            return Ok(());
         }
         let _alone = inner.gate.write().unwrap_or_else(|e| e.into_inner());
-        let copy = inner.mirror.private_copy();
-        self.before = Some(copy.read_workspace(Workspace::snapshot));
-        let mirror = self.conn.retarget(copy);
-        self.refused = false;
-        self.staged.clear();
-        self.staged_was_dist.clear();
-
-        let result = self.run_in_copy(&statements[idx..], &mut on_ok);
-        let flushed = self.flush_staged();
-        let kept = if self.refused { Ok(()) } else { self.publish(&[]) };
-        self.conn.retarget(mirror);
-        self.before = None;
-        self.staged.clear();
-        self.staged_was_dist.clear();
+        let result = self.on_a_copy(e);
         let saved = inner.save_state();
-        result?;
-        flushed?;
-        kept?;
-        saved
-    }
-
-    fn run_in_copy(&mut self, statements: &[Expr], on_ok: &mut dyn FnMut(&Expr, K)) -> KResult<()> {
-        let is_dist_call = |e: &Expr| matches!(e, Expr::Apply { target, .. } if matches!(&**target, Expr::Var(f) if resolve(*f) == ".kix.dist"));
-        for (i, s) in statements.iter().enumerate() {
-            let has_more = i + 1 < statements.len();
-            let pure_local = !matches!(s, Expr::SysCmd { .. }) && !is_dist_call(s) && self.names().refs(s).none();
-            if !self.staged.is_empty() && !pure_local {
-                self.flush_staged()?;
-                self.publish(&[])?;
-            }
-            let v = if pure_local && (!self.staged.is_empty() || has_more) {
-                if self.staged.is_empty() {
-                    self.publish(&[])?;
-                }
-                let dist_before: HashSet<SymId> = self.names().all_tables().into_iter().collect();
-                self.note("control");
-                let res = self.conn.eval_expr(s);
-                let local_tables: Vec<SymId> = self.conn.server().read_workspace(|ws| {
-                    ws.vars
-                        .keys()
-                        .copied()
-                        .filter(|&n| is_distributed(ws, n) && !dist_before.contains(&n))
-                        .collect()
-                });
-                for n in local_tables {
-                    if !self.staged.contains(&n) {
-                        self.staged.push(n);
-                    }
-                }
-                res?
-            } else if let Some(v) = self.try_assign_pure(s, has_more)? {
-                v
-            } else {
-                if i > 0 {
-                    self.publish(&[])?;
-                }
-                let res = self.exclusive(s)?;
-                if has_more {
-                    self.publish(&[])?;
-                }
-                res
-            };
-            on_ok(s, v);
-        }
-        Ok(())
-    }
-
-    /// Fast path for `name: <pure distributed read>`, staging intermediate tables when `has_more` is true.
-    fn try_assign_pure(&mut self, e: &Expr, has_more: bool) -> KResult<Option<K>> {
-        let Expr::Assign { name, global: false, op: None, val } = e else { return Ok(None) };
-        if !self.names().is_pure(val) {
-            return Ok(None);
-        }
-        let Some(v) = self.read(val)? else { return Ok(None) };
-        let qname = self.names().qualify(*name);
-        let was_dist = self.names().is_dist_exact(qname);
-        if is_table(&v) && !kixdb::parser::is_builtin_verb(resolve(qname)) {
-            if has_more {
-                if self.staged.is_empty() {
-                    self.publish(&[])?;
-                }
-                let assign = Expr::Assign { name: *name, global: false, op: None, val: Box::new(Expr::Lit(v)) };
-                self.note("control");
-                let out = self.conn.eval_expr(&assign)?;
-                if was_dist {
-                    self.staged_was_dist.insert(qname);
-                }
-                if !self.staged.contains(&qname) {
-                    self.staged.push(qname);
-                }
-                return Ok(Some(out));
-            }
-            self.publish(&[])?;
-            let assign = Expr::Assign { name: *name, global: false, op: None, val: Box::new(Expr::Lit(v.clone())) };
-            self.note("control");
-            let out = self.conn.eval_expr(&assign)?;
-            let done = self.distribute(qname, &v, None).and_then(|_| self.commit(false, |_, _| Ok(())).map(|_| ()));
-            self.unless_refused(done)?;
-            return Ok(Some(out));
-        }
-        if !was_dist {
-            let assign = Expr::Assign { name: *name, global: false, op: None, val: Box::new(Expr::Lit(v)) };
-            self.note("control");
-            let out = self.conn.eval_expr(&assign)?;
-            self.staged.retain(|&n| n != qname);
-            return Ok(Some(out));
-        }
-        self.publish(&[])?;
-        let assign = Expr::Assign { name: *name, global: false, op: None, val: Box::new(Expr::Lit(v)) };
-        self.on_mirror(&assign).map(Some)
-    }
-
-    fn flush_staged(&mut self) -> KResult<()> {
-        if self.staged.is_empty() {
-            return Ok(());
-        }
-        let staged = std::mem::take(&mut self.staged);
-        let was_dist = std::mem::take(&mut self.staged_was_dist);
-        let mut first_error = None;
-        for name in staged {
-            let val = self.conn.server().read_workspace(|ws| ws.vars.get(&name).cloned());
-            let done = match val {
-                Some(v) if is_table(&v) && !kixdb::parser::is_builtin_verb(resolve(name)) => self.distribute(name, &v, None),
-                _ if was_dist.contains(&name) => {
-                    let drop = LoadReq::new(resolve(name), LoadMode::Drop, &K::Null, None);
-                    self.changes.extend((0..self.inner.shards().len()).map(|s| (s, TxnOp::Load(drop.clone()))));
-                    Ok(())
-                }
-                _ => Ok(()),
-            };
-            if let Err(e) = done {
-                first_error.get_or_insert(e);
-            }
-        }
-        let done = match first_error {
-            Some(e) => Err(e),
-            None => self.commit(false, |_, _| Ok(())).map(|_| ()),
-        };
-        self.unless_refused(done)
+        let v = result?;
+        saved?;
+        Ok(v)
     }
 
     /// The value of a read of distributed tables that needs no table brought to the control node.
@@ -729,7 +560,7 @@ impl ClusterSession {
         let next_temp = || inner.next_temp.fetch_add(1, Ordering::SeqCst);
         let slots = inner.slots();
         f(&mut Planner {
-            names: Names { mirror: &mirror, ns, local: &self.staged },
+            names: Names { mirror: &mirror, ns },
             mirror: &mut self.conn,
             slots: &slots,
             broadcast_limit: inner.broadcast_limit.load(Ordering::SeqCst),
@@ -747,6 +578,21 @@ impl ClusterSession {
     /// own repeats.
     fn analyze_read(&mut self, e: &Expr) -> Option<Push> {
         distinct_query(e).and_then(|q| self.analyze(&q)).or_else(|| self.analyze(e))
+    }
+
+    /// Run `e` against a private copy of the mirror, then make in the mirror what changed there, unless the shards did
+    /// not take a change. (So nothing is written there that is only held for the statement, such as a gathered table.)
+    fn on_a_copy(&mut self, e: &Expr) -> KResult<K> {
+        let copy = self.inner.mirror.private_copy();
+        self.before = Some(copy.read_workspace(Workspace::snapshot));
+        let mirror = self.conn.retarget(copy);
+        self.refused = false;
+        let result = self.exclusive(e);
+        let kept = if self.refused { Ok(()) } else { self.publish(&[]) };
+        self.conn.retarget(mirror);
+        self.before = None;
+        kept?;
+        result
     }
 
     /// Write to the mirror what has changed in the private copy since it was last written, and remove `drop`.
@@ -780,8 +626,13 @@ impl ClusterSession {
             return self.mutate(m);
         }
         // `x: select ...` reads on the shards, then assigns on the control node
-        if let Some(v) = self.try_assign_pure(e, false)? {
-            return Ok(v);
+        if let Expr::Assign { name, global: false, op: None, val } = e {
+            if self.names().is_pure(val) {
+                if let Some(v) = self.read(val)? {
+                    let assign = Expr::Assign { name: *name, global: false, op: None, val: Box::new(Expr::Lit(v)) };
+                    return self.on_mirror(&assign);
+                }
+            }
         }
         if let Some(v) = self.read(e)? {
             return Ok(v);
@@ -1299,9 +1150,9 @@ impl ClusterSession {
             }
             "l" => {
                 let mut last = K::Null;
-                let statements = parse_script(&std::fs::read_to_string(arg)?)?;
-                self.run_in_copy(&statements, &mut |_, v| last = v)?;
-                self.flush_staged()?;
+                for s in parse_script(&std::fs::read_to_string(arg)?)? {
+                    last = self.exclusive(&s)?;
+                }
                 Ok(last)
             }
             "t" | "ts" => {
@@ -1313,8 +1164,9 @@ impl ClusterSession {
                 let t0 = Instant::now();
                 let mut bytes = 0;
                 for _ in 0..count {
-                    self.run_in_copy(&statements, &mut |_, v| bytes = v.approx_bytes())?;
-                    self.flush_staged()?;
+                    for s in &statements {
+                        bytes = self.exclusive(s)?.approx_bytes();
+                    }
                 }
                 let ms = t0.elapsed().as_millis() as i64;
                 Ok(match cmd {
