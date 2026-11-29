@@ -375,7 +375,8 @@ impl Connection {
         (!matches!(&result, Err(e) if e.signal == "snapshot")).then_some(result)
     }
 
-    /// Evaluate an incoming IPC `K` message (string query OR functional list `("fn"; arg1; arg2)`).
+    /// Evaluate an incoming IPC `K` message: a string of q, a name, or a function and its arguments `("fn"; arg1; arg2)`.
+    /// Anything else is its own value.
     pub fn eval_ipc_message(&mut self, msg: &K) -> KResult<K> {
         match msg {
             K::Char(c) => self.eval(&(*c as char).to_string()),
@@ -383,7 +384,7 @@ impl Connection {
                 let code = String::from_utf8_lossy(bs);
                 self.eval(&code)
             }
-            K::Vector(ColVec::General(_, items)) if !items.is_empty() => {
+            K::Sym(_) | K::Vector(ColVec::General(..)) if !matches!(msg, K::Vector(list) if list.is_empty()) => {
                 if let Some(res) = self.interceptor.as_mut().and_then(|i| i.eval_message(msg)) {
                     return res;
                 }

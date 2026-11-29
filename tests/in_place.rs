@@ -74,8 +74,7 @@ fn assigning_at_depth() {
         ("L[1;1;0]: 42; L", "(1 2;(3 4;42 6))"),
         ("s: (\"ab\"; \"cd\")!(1 2; 3 4); s[\"cd\"; 1]: 9; s \"cd\"", "3 9"),
         ("t[`a; 1]: 20; t`a", "1 20 3"),
-        ("t[1; `a]: 5", "'nyi"),
-        ("t`a", "1 20 3"),
+        ("t[1; `a]: 5; t`a", "1 5 3"),
         ("f: {[m] m[0;0]: 99; m}; (f o; o)", "((99 2 3;4 5 6);(1 2 3;4 5 6))"),
         ("g: {o[0;0]: 50; 0}; g 0; o", "(50 2 3;4 5 6)"),
         // the functional form takes lists of indices as the brackets do
@@ -83,6 +82,35 @@ fn assigning_at_depth() {
         (".[(1 2 3; 4 5 6); (::; 0); +; 100]", "(101 2 3;104 5 6)"),
         ("x: 1 2 3; x[0 1]: 7 8 9", "'length"),
         ("x[0 1]: 7 8; x", "7 8 3"),
+    ]);
+}
+
+#[test]
+fn assigning_to_rows_of_a_table() {
+    check("t: ([] s: `a`b`c; v: 1 2 3; m: (1; `q; \"ab\")); u: t; sym: `a`b; e: ([] s: `sym$`a`b)", &[
+        // a list gives each column its value, a dictionary some of them, and a table a row to each
+        ("t[0]: (`z; 10; 2.5); value flip t", "(`z`b`c;10 2 3;(2.5;`q;\"ab\"))"),
+        ("t[2]: enlist[`s]!enlist `w; t`s", "`z`b`w"),
+        ("t[0 1]: ([] s: `p`q; v: 4 5; m: (6; 7)); value flip t", "(`p`q`w;4 5 3;(6;7;\"ab\"))"),
+        ("t[1 2; `v]: 7 8; t`v", "4 7 8"),
+        ("t[0 1; `v] +: 1; t`v", "5 8 8"),
+        ("t[0; `v`s]: (0; `o); (t`v; t`s)", "(0 8 8;`o`q`w)"),
+        ("t[; `v]: 9; t`v", "9 9 9"),
+        // the functional forms
+        ("(.[t; (1; `v); :; 5])`v", "9 5 9"),
+        ("(@[t; 0; :; (`y; 1; 1)])`s", "`y`q`w"),
+        (".[`t; (0; `v); +; 100]; @[`t; 2; :; enlist[`v]!enlist 7]; t`v", "109 9 7"),
+        // a function's own table is not the global one, and nor is a copy
+        ("f: {[x] x[0; `v]: 0; x`v}; (f t; t`v; u`v)", "(0 9 7;109 9 7;1 2 3)"),
+        // what cannot be done changes nothing
+        ("t[0; `v]: 2.5", "'type"),
+        ("t[3; `v]: 1", "'domain"),
+        ("t[-1]: (`a; 1; 1)", "'domain"),
+        ("t[0]: 1 2", "'length"),
+        ("t[0]: `v`none!1 2", "'mismatch"),
+        ("t[0 1]: ([] s: enlist `a)", "'length"),
+        ("e[0; `s]: `none", "'cast"),
+        ("(t`v; e`s)", "(109 9 7;`sym$`a`b)"),
     ]);
 }
 

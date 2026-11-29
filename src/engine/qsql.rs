@@ -4,9 +4,8 @@ use crate::engine::ops::{
     aggregate_by_ids, aggregate_rows, count_by_ids, distinct_op, eval_binary_prim, eval_unary_prim, first_rows,
     group_ids, groups_from_ids, sort_order, weighted_by_ids,
 };
-use crate::engine::joins::match_keys;
 use crate::engine::par::{self, true_rows};
-use crate::engine::writes::row_changes;
+use crate::engine::writes::{check_new_keys, row_changes};
 use crate::engine::{Engine, RowNumbers, Write};
 use crate::error::{KError, KResult};
 use crate::parser::infer_col_name;
@@ -1081,8 +1080,8 @@ impl<'a> Engine<'a> {
             K::KeyedTable(kt) => {
                 let rows = KeyedTable::from_flip_nkeys(&incoming, kt.keys.ncols())?;
                 let K::KeyedTable(new) = &rows else { return Err(KError::ty("rows do not form a keyed table")) };
-                if !allow_key_overwrite && match_keys(kt, &new.keys.vals.iter().collect::<Vec<_>>(), added).iter().any(Option::is_some) {
-                    return Err(KError::new("insert", "duplicate key in keyed table insert"));
+                if !allow_key_overwrite {
+                    check_new_keys(kt, &new.keys.vals.iter().collect::<Vec<_>>(), added)?;
                 }
                 Ok((crate::engine::joins::union_join(target, &rows)?, start, added))
             }

@@ -13,8 +13,8 @@ Integer arithmetic and aggregates wrap on overflow.
 * Arithmetic on booleans, bytes, shorts and ints gives ints; `&` and `|` give the wider of their two types. `div` rounds
   down and `mod` takes the divisor's sign. Floats compare as equal within a relative difference of 2^-43.
 * Month, date, datetime and timestamp compare in the finer of two types, as do minute, second, time and timespan. A list
-  such as `12:34 01:02:03` takes the finer type, or the type a letter after its last item names (`u v t n`). A date plus a
-  timespan is a timestamp.
+  such as `12:34 01:02:03` takes the finer type, or the type a letter after its last item names (`u v t n`); an `m`
+  there makes every item a month (`2018.05 2018.07 2019.01m`). A date plus a timespan is a timestamp.
 * A temporal null or infinity cast or converted to another temporal type is that type's null or infinity, and a date too
   far off for a timestamp is an infinite one. Casting a number's infinity keeps the number (`` `int$0Wh `` is `32767i`).
 * `"P"$`, `"Z"$` and `"N"$` read the forms q writes, a date with `-` or without separators (`20191122-11:11`), and for
@@ -69,10 +69,13 @@ Unlike kdb+, which holds positions in the domain:
   `x[i]::v` change the global from inside a function (a local of that name, where there is one, as `x::v` does)
 * assignment at depth `x[i;j]:v` and `x[i;j]+:v`: an index left empty (`x[;j]`) or a list of indices stands for each
   of those items, and a list of values then gives one to each (`'length` otherwise). Nothing can be assigned through a
-  second pair of brackets (`x[i][j]:v` is `'assign`). A row of a table is not assigned so (`t[i;c]:v` is `'nyi`; give
-  the column first, `t[c;i]:v`, or use `update`)
+  second pair of brackets (`x[i][j]:v` is `'assign`)
+* rows of a table are assigned by number, one or a list of them: `t[i]:row` (a value for each column, a dictionary of
+  some, or for several rows a table), `t[i;c]:v`, which is `t[c;i]:v`, and `@[t;i;f;y]` and `.[t;(i;c);f;y]`. A column
+  keeps its type (`'type`). A keyed table is not assigned to so; use `upsert` or `update`
 * lambdas `{[a;b] ...}` (implicit `x y z`), projections `f[1;]`, early return `:value`
 * adverbs `'` `/` `\` `':` `/:` `\:`, and the words `each`, `over`, `scan`, `prior`
+* `'[f;g]` composes: applied to arguments, it is `f` of what `g` makes of them (`'[;]/[(f;g;h)]` composes several)
 * `$[c;t;f]`, `if[...]`, `do[...]`, `while[...]`; a null condition is true; `[a;b;c]` runs expressions in turn
 * `?[c;a;b]` chooses item by item; `.z.s` is the running lambda; lines holding only `/` and `\` enclose a comment
 * signal `'err`, protected evaluation `@[f;x;handler]` and `.[f;args;handler]`
@@ -93,6 +96,7 @@ What would otherwise end the process signals an error that can be trapped:
 
 * `'stack`: more than 2,000 calls inside one another (a function that calls itself without end, say, or text that
   evaluates itself), or source text nested more than 2,000 deep.
+* `'stack` also: bytes from a client, or given to `-9!`, that hold a value nested more than 100,000 deep.
 * `'wsfull`: a list for which there is no memory, where its length is given by a number: `til`, `#`, `?` (roll and
   deal), `$` (padding), `where` and `cross`.
 
@@ -130,8 +134,10 @@ update cols by groups from t where c                    / from `t changes t in p
 delete from t where c                                    / delete c1, c2 from t
 ```
 
-A column without a name takes the first name in its expression (the one after a verb such as `xbar`), otherwise `x`.
-An `update` of some rows takes a value for each of them, of the column's type.
+A column without a name takes the first name in its expression (the one after a verb such as `xbar`, or the column that
+is given an attribute, as in ``` update `g#sym from t ```), otherwise `x`.
+An `update` of some rows takes a value for each of them, of the column's type. An `insert` into a keyed table signals
+`'insert`, and adds nothing, if a row's key is already there or is that of another of the rows.
 
 `where` clauses filter one after another: each sees only the rows the previous ones kept. `i` is a row's number in the
 whole table, counted from 0, wherever it is used: also in a later `where` clause, after a filter and within a group.
@@ -217,10 +223,9 @@ A variable assigned one of these names takes its place. Where they differ from k
 
 ## Not implemented
 
-* `ej` only in bracket form.
 * A synchronous call from a server to a client.
 * q's other commands of one character (`\B \C \e \g \o \r \s \T \u \_ \1 \2`).
-* The parse tree of a composition, and `'[f;g]`.
+* The parse tree of a composition.
 * The callbacks of web and socket servers (`.z.ph .z.pp .z.pm .z.ac .z.ws .z.wo .z.wc`), `.z.pq` and `.z.pd`: kixdb has
   none of these.
 * `.z.e .z.ex .z.ey .z.m .z.M .z.zd`.

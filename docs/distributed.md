@@ -481,9 +481,15 @@ shards must match.
 
 ## Limits
 
-* **Upgrade the control nodes and all shards together:** the messages between them change from version to version.
-  (Since [columns of strings](storage.md#columns-of-strings) are sent and saved packed, an earlier version cannot read
-  what a later one wrote. Query results carry byte, char and GUID columns differently from earlier versions too.)
+* **Run the control nodes and all shards from the same build**, and to upgrade, stop them all, upgrade them and start
+  them again: the messages between them change with the code. Each request carries a fingerprint of the sources that its
+  sender was built from (any change to them, their manifests or `Cargo.lock` changes it; line endings do not), and a node
+  refuses another's before doing anything: `'cluster`, naming both, and `run every node of a cluster from the same
+  build`. A node prints the first request it refuses, which is how replicas of different builds, which cannot work
+  together, show it. Earlier versions do not check, but can neither read what this one sends nor have it take what they
+  send. This does not cover what nodes save to disk, or the kdb+ IPC of clients.
+* **Saved data:** since [columns of strings](storage.md#columns-of-strings) are sent and saved packed, an earlier version
+  cannot read what a later one wrote.
 * **Every node is trusted fully.** A certificate of the cluster's authority gives full access to every shard, and
   certificates cannot be revoked one by one (see [Security](#security)).
 * **A single control node is a single point of failure** ([several](#several-control-nodes) are not), and gathering

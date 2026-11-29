@@ -393,10 +393,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The value of a message as a connection sends them: code, or a function (or its name) and its arguments.
+    /// The value of a message as a connection sends them: code, a name, or a function (or its name) and its arguments.
     pub fn eval_message(&mut self, msg: &K) -> KResult<K> {
         match msg {
             K::Char(c) => self.eval_str(&(*c as char).to_string()),
+            K::Sym(name) => self.get_var(*name),
             K::Vector(ColVec::Char(_, code)) => self.eval_str(&String::from_utf8_lossy(code)),
             K::Vector(ColVec::General(_, items)) if !items.is_empty() => {
                 let function = match &items[0] {
@@ -1568,6 +1569,10 @@ impl<'a> Engine<'a> {
                 self.apply_value(lhs, &args)
             }
             "set" => self.eval_set(lhs, rhs),
+            "'" => match (lhs, rhs) {
+                (K::Func(f), K::Func(g)) => Ok(K::Func(Func::Comp(Box::new(f.clone()), Box::new(g.clone())))),
+                _ => Err(KError::ty("'[f;g] composes two functions")),
+            },
             // (with a seed set by `\S`, `n?y` draws from it)
             "?" if matches!(lhs, K::Long(_) | K::Int(_)) => {
                 match self.ws.host.random.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -2357,7 +2362,7 @@ impl<'a> Engine<'a> {
         self.amend_in_place(target, &idx, None, &new_sub)
     }
 
-    fn amend_in_place(&mut self, target: K, indices: &[Option<K>], op: Option<SymId>, rhs: &K) -> KResult<K> {
+    pub(super) fn amend_in_place(&mut self, target: K, indices: &[Option<K>], op: Option<SymId>, rhs: &K) -> KResult<K> {
         let Some(first) = indices.first() else {
             return Ok(rhs.clone());
         };
@@ -2454,7 +2459,18 @@ impl<'a> Engine<'a> {
                     }
                     return Ok(K::Table(Arc::new(f)));
                 }
-                Err(KError::nyi("row-indexed table assignment (use update ... from `t)"))
+                match first {
+                    None | Some(K::Null | K::Long(_) | K::Int(_) | K::Short(_) | K::Vector(ColVec::Long(..) | ColVec::Int(..) | ColVec::Short(..))) => {
+                        let rows = first.clone().filter(|r| !matches!(r, K::Null)).map_or_else(|| ops::til_op(f.nrows() as i64), Ok)?;
+                        let new = match op {
+                            Some(_) => apply_op(&ops::index_k(&K::Table(t.clone()), &[Some(rows.clone())])?, rhs, self)?,
+                            None => rhs.clone(),
+                        };
+                        drop(t);
+                        self.amend_rows(f, &rows, &new)
+                    }
+                    _ => Err(KError::ty("a table is assigned to by its columns or by row numbers")),
+                }
             }
             _ => Err(KError::ty("cannot index-assign target")),
         }

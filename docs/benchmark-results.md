@@ -1,5 +1,128 @@
 # Benchmark results: scale factor 0.3
 
+## Before and after the performance work
+
+Measured 2026-11-29 on mains power, on the machine described under [Setup](#setup): commit `fcb1340`, from before the
+performance work, and commit `4228195`, run back to back, **one run each**. The benchmark programs and queries are the
+same in both. Query totals and load times in seconds, before to now:
+
+| Configuration | TPC-H queries | TPC-DS queries | TPC-H load | TPC-DS load |
+| --- | ---: | ---: | ---: | ---: |
+| Single node | 0.43 to 0.25 | 0.13 to 0.10 | 1.94 to 1.79 | 0.17 to 0.18 |
+| Cluster, 1 shard, in-process | 0.76 to 0.46 | 0.36 to 0.29 | 1.47 to 1.40 | 0.43 to 0.41 |
+| Cluster, 3 shards, in-process | 0.52 to 0.42 | 0.31 to 0.29 | 1.25 to 1.21 | 0.42 to 0.41 |
+| Cluster, 6 shards, in-process | 0.49 to 0.40 | 0.28 to 0.31 | 1.14 to 1.16 | 0.39 to 0.40 |
+| Cluster, 12 shards, in-process | 0.52 to 0.42 | 0.33 to 0.33 | 1.14 to 1.10 | 0.43 to 0.43 |
+| Cluster, 3 shard processes | 0.50 to 0.42 | 0.29 to 0.26 | 1.25 to 1.09 | 0.38 to 0.41 |
+| Cluster, 6 shard processes | 0.47 to 0.40 | 0.26 to 0.32 | 1.04 to 1.03 | 0.35 to 0.36 |
+
+* **Single node:** the largest gains were TPC-H Q5 (44 to 6 ms), Q9 (78 to 27), Q10 (33 to 11) and Q22 (15 to 5).
+* **Cluster:** TPC-H took 15 to 39% less time. TPC-DS changed little: it was faster in some setups and slower in others.
+* **Slower by 8 ms or more in some setups:** TPC-H Q3 (16 to 30 ms, 3 shards in-process; 15 to 32, 6 processes) and
+  Q18 (49 to 63, 3 processes); TPC-DS Q6 (9 to 26, 3 in-process), Q15 (8 to 26, 6 processes), Q22 (32 to 49, 6
+  processes), Q36 (21 to 45, 6 in-process), Q38 (40 to 53, 3 in-process; 35 to 51, 6 processes) and Q87 (42 to 52, 1
+  shard). None was so in more than two of the six cluster setups, and with single runs the cause is not established.
+* **TPC-H Q22** on the cluster took 33 to 44 ms before and 9 to 23 ms now.
+* Every cluster answer matched the single node's.
+
+### Where the cluster's time goes
+
+With 3 shard processes, the queries took 181 ms longer than on one engine in the same process for TPC-H, and 152 ms
+longer for TPC-DS. The largest differences, in milliseconds (one engine to cluster):
+
+| Suite | Queries |
+| --- | --- |
+| TPC-H | Q9 37 to 104, Q18 22 to 63, Q10 10 to 25, Q3 8 to 17, Q8 5 to 14 |
+| TPC-DS | Q38 16 to 41, Q87 14 to 37, Q22 5 to 27, Q19 2 to 12, Q36 6 to 16 |
+
+* Q9 and Q18 make up 60% of the TPC-H difference (47% with the shards in-process).
+* The plans of Q9 and Q38 have the shards send rows to the control node, which joins or groups them there. How the time
+  divides between sending, merging and that work was not measured.
+* **No query of either suite shuffles or broadcasts rows** (the plans of every statement, 3 shards), so nothing here says
+  how fast those are.
+
+#### TPC-H Q9
+
+Measured 2026-11-29 on mains power, 3 shards in-process, each statement's median of 11 runs in one process (a temporary
+program, not kept). Milliseconds, Q9 whole and the parts of it that the shards answer:
+
+| Statement | Rows returned | One engine | Cluster |
+| --- | ---: | ---: | ---: |
+| Q9 | 175 | 28 | 79 |
+| the keys of the green parts | 11,632 | 2.9 | 2.4 |
+| their rows of `lineitem`, five columns | 349,247 | 6.3 | 32 |
+| the year of every order | 450,000 | 6.2 | 24 |
+| their rows of `partsupp` | 46,528 | 0.8 | 3.3 |
+| suppliers' nations | 3,000 | 0.3 | 0.9 |
+
+* **Returning rows is the cost.** The shards filter and add up the `lineitem` rows in 4 ms; returning one column of them
+  takes 16 ms and five 32, rows merged in order.
+* The five parts add up to 62 ms of the 79, so they appear to be asked one after another; the rest is the control node's
+  joins and grouping.
+* `lineitem` and `orders` are placed by order key, but the join between them runs on the control node: the planner joins
+  on the shards only with a table, whose columns have the same names, and here the right side is a query that renames
+  the key.
+* Rewriting the query did not help: returning only the orders needed took 100 ms, as finding them costs more than it
+  saves, and joining `orders` first took 78.
+
+### Per query (milliseconds)
+
+TPC-H:
+
+| Query | Single node: before | now | 3 shard processes: before | now |
+| --- | ---: | ---: | ---: | ---: |
+| Q1 | 40 | 27 | 44 | 27 |
+| Q2 | 2 | 2 | 5 | 5 |
+| Q3 | 12 | 7 | 15 | 17 |
+| Q4 | 6 | 5 | 9 | 10 |
+| Q5 | 44 | 6 | 13 | 14 |
+| Q6 | 10 | 8 | 5 | 5 |
+| Q7 | 11 | 8 | 16 | 17 |
+| Q8 | 8 | 5 | 13 | 14 |
+| Q9 | 78 | 27 | 118 | 104 |
+| Q10 | 33 | 11 | 66 | 25 |
+| Q11 | 2 | 1 | 2 | 3 |
+| Q12 | 24 | 14 | 17 | 15 |
+| Q13 | 21 | 16 | 22 | 20 |
+| Q14 | 5 | 4 | 5 | 5 |
+| Q15 | 5 | 4 | 6 | 5 |
+| Q16 | 13 | 11 | 15 | 14 |
+| Q17 | 3 | 2 | 4 | 4 |
+| Q18 | 47 | 53 | 49 | 63 |
+| Q19 | 9 | 6 | 7 | 6 |
+| Q20 | 10 | 8 | 8 | 8 |
+| Q21 | 26 | 23 | 28 | 28 |
+| Q22 | 15 | 5 | 33 | 10 |
+
+TPC-DS:
+
+| Query | Single node: before | now | 3 shard processes: before | now |
+| --- | ---: | ---: | ---: | ---: |
+| Q1 | 4 | 3 | 8 | 8 |
+| Q3 | 1 | 1 | 3 | 3 |
+| Q6 | 3 | 2 | 9 | 9 |
+| Q7 | 3 | 2 | 5 | 6 |
+| Q12 | 2 | 2 | 4 | 4 |
+| Q15 | 3 | 2 | 8 | 8 |
+| Q19 | 3 | 1 | 8 | 12 |
+| Q20 | 2 | 1 | 3 | 4 |
+| Q22 | 9 | 7 | 38 | 27 |
+| Q26 | 1 | 2 | 4 | 4 |
+| Q27 | 3 | 3 | 12 | 12 |
+| Q36 | 5 | 6 | 14 | 16 |
+| Q38 | 21 | 17 | 40 | 41 |
+| Q42 | 1 | 1 | 2 | 3 |
+| Q43 | 6 | 5 | 7 | 6 |
+| Q50 | 14 | 11 | 17 | 14 |
+| Q52 | 1 | 1 | 2 | 3 |
+| Q55 | 1 | 1 | 2 | 2 |
+| Q69 | 2 | 3 | 7 | 8 |
+| Q87 | 20 | 14 | 58 | 37 |
+| Q96 | 1 | 1 | 2 | 2 |
+| Q98 | 4 | 3 | 6 | 5 |
+| Q11 | 17 | 11 | 25 | 20 |
+| Q51 | 1 | 1 | 2 | 2 |
+
 ## Bulk bytes, grouping by several columns and cluster row counts
 
 Measured 2026-11-28 on mains power: the engine, cluster and grouping code as it was before commit `0c32dd0`, against
@@ -838,4 +961,4 @@ target/release/examples/tpcds_cluster --sf 0.3 --shards 6
 For shard processes, start `kix-shard --id N --listen 127.0.0.1:PORT --insecure` for each shard (the benchmark
 programs connect without TLS), list them in a file such as
 `{"shards":[{"id":0,"addr":"127.0.0.1:52050"}]}`, and pass `--config FILE` to the cluster program. Restart the shards
-between runs.
+between runs. With `PLAN_ALL=1` set, the cluster programs print the plan of every statement.

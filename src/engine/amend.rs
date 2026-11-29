@@ -58,6 +58,10 @@ impl Engine<'_> {
     /// `x[i;j;...]:y`, or with `op` `x[i;j;...]+:y`: the first index chooses what the rest assign to.
     pub(super) fn amend_deep(&mut self, mut target: K, indices: &[Option<K>], op: Option<SymId>, rhs: &K) -> KResult<K> {
         let Some((first, rest)) = indices.split_first() else { return Ok(rhs.clone()) };
+        // `t[i;c]` of one column is `t[c;i]`, which changes the column once however many rows are named
+        if let (K::Table(_), false, [Some(column @ K::Sym(_))]) = (&target, matches!(first, Some(K::Sym(_))), rest) {
+            return self.amend_deep(target, &[Some(column.clone()), first.clone()], op, rhs);
+        }
         let Some(keys) = several(&target, first.as_ref())? else {
             let step = [first.clone()];
             let new = self.amend_in_place(ops::index_k(&target, &step)?, rest, op, rhs)?;
@@ -78,6 +82,40 @@ impl Engine<'_> {
             target = self.amend_deep(target, &full, op, &part(rhs, n, count)?)?;
         }
         Ok(target)
+    }
+
+    /// `t[rows]:y`: set the items at `rows` of the columns that `y` gives: a dictionary of some of them or a list of one
+    /// item for each (for every row), or a table with a row for each of `rows`. A column keeps its type.
+    pub(super) fn amend_rows(&mut self, mut table: Flip, rows: &K, y: &K) -> KResult<K> {
+        let count = if rows.is_atom() { 1 } else { rows.count() };
+        for n in 0..count {
+            let row = if rows.is_atom() { rows.clone() } else { ops::index_k(rows, &[Some(K::Long(n as i64))])? };
+            let row = usize::try_from(row.as_i64()?).ok().filter(|&r| r < table.nrows()).ok_or_else(|| KError::domain("the table has no such row"))?;
+            let given = match y {
+                K::Table(t) if !rows.is_atom() && t.nrows() == count => ops::index_k(y, &[Some(K::Long(n as i64))])?,
+                K::Table(_) => return Err(KError::length("a table assigned to rows needs one row for each")),
+                every => every.clone(),
+            };
+            let values: Vec<(K, K)> = match &given {
+                K::Dict(d) => (0..d.keys.count()).map(|i| Ok((ops::index_k(&d.keys, &[Some(K::Long(i as i64))])?, ops::index_k(&d.vals, &[Some(K::Long(i as i64))])?))).collect::<KResult<_>>()?,
+                K::Vector(list) if list.len() == table.ncols() => table.cols.iter().enumerate().map(|(i, &c)| (K::Sym(c), list.get_atom(i))).collect(),
+                _ => return Err(KError::length("a row needs a value for each column, or a dictionary of some")),
+            };
+            for (name, value) in values {
+                let at = match name {
+                    K::Sym(name) => table.col_idx(name),
+                    _ => None,
+                };
+                let at = at.ok_or_else(|| KError::new("mismatch", "the table has no such column"))?;
+                // (a column that would not change is not copied)
+                if table.vals[at].get_atom(row) != value {
+                    let column = std::mem::replace(&mut table.vals[at], ColVec::from_atoms(vec![]));
+                    let K::Vector(column) = self.amend_in_place(K::Vector(column), &[Some(K::Long(row as i64))], None, &value)? else { unreachable!("a list stays one") };
+                    table.vals[at] = column;
+                }
+            }
+        }
+        Ok(K::Table(Arc::new(table)))
     }
 
     /// The value that an assignment to `name` changes (`global`: a `::` or an indexed assignment, which reaches a

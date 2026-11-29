@@ -39,7 +39,7 @@ async fn act(ch: Channel, kind: &str, body: Vec<u8>) -> Result<(), Status> {
     };
     let mut client = FlightClient::new_from_inner(client);
     for (kind, body) in pieces(kind, body) {
-        let mut results = client.do_action(Action::new(kind, body)).await.map_err(status)?;
+        let mut results = client.do_action(Action::new(wire::stamped(&kind), body)).await.map_err(status)?;
         while results.try_next().await.map_err(status)?.is_some() {}
     }
     Ok(())
