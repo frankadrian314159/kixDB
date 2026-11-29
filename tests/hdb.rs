@@ -215,6 +215,9 @@ fn tables_written_without_versions_are_read_and_then_kept_as_versions() {
     ]);
     let table = dir.path().join("db/2026.01.01/t");
     assert_eq!(entries(&table), [".d", "x", "y"]);
+    // adding rows to one writes it whole, as a version
+    check(&mut c, &[("`:db/2026.01.01/t/ upsert (0; 0); exec x from t", "1 2 0")]);
+    one_version(&table);
     check(&mut c, &[("`:db/2026.01.01/t/ set ([] x: 5 6 7; y: 8 9 10); (exec x from t; count t)", "(5 6 7;3)")]);
     one_version(&table);
 }
@@ -223,11 +226,12 @@ fn tables_written_without_versions_are_read_and_then_kept_as_versions() {
 fn a_write_that_stops_part_way_leaves_the_table_as_it_was() {
     let (dir, mut c) = workspace();
     check(&mut c, &[("`:db/2026.01.01/t/ set ([] x: 1 2; y: 3 4); system \"l db\"; exec x from t", "1 2")]);
-    // part of a next version, and a `.current` not yet in place
+    // part of a next version, and a `.current` not yet in place (also as earlier versions of kixdb named it)
     let table = dir.path().join("db/2026.01.01/t");
     std::fs::create_dir(table.join(".v7")).unwrap();
     std::fs::write(table.join(".v7/x"), b"half").unwrap();
     std::fs::write(table.join(".current.new"), b"7").unwrap();
+    std::fs::write(table.join(".current.next"), b"7").unwrap();
     check(&mut c, &[("(exec x from t; count t)", "(1 2;2)")]);
     check(&mut c, &[("`:db/2026.01.01/t/ set ([] x: enlist 9; y: enlist 9); exec x from t", ",9")]);
     assert_eq!(entries(&table.join(one_version(&table))), [".d", "x", "y"]);
@@ -276,6 +280,177 @@ fn other_processes_see_whole_versions_also_when_a_writer_is_killed() {
     // when no reader holds an old version any more, a write leaves only its own
     assert!(process("w 1000").wait().unwrap().success());
     one_version(&dir.path().join("db/2026.01.01/t"));
+}
+
+/// What `.current` of a table says: its version and, after rows have been added to it, its rows and the bytes of each
+/// column's file that hold them.
+fn current(table: &std::path::Path) -> Vec<u64> {
+    std::fs::read_to_string(table.join(".current")).unwrap().split(' ').map(|n| n.parse().unwrap()).collect()
+}
+
+#[test]
+fn rows_are_added_to_the_ends_of_the_column_files() {
+    let (dir, mut c) = workspace();
+    let table = dir.path().join("db/t");
+    // a row of symbols that are enumerated, longs, mixed items, a grouped column and booleans
+    c.eval("row: {[s;x;m;g;b] .Q.en[`:db] ([] s: enlist s; x: enlist x; m: enlist m; g: enlist g; b: enlist b)}").unwrap();
+    check(&mut c, &[("`:db/t/ set .Q.en[`:db] ([] s:`a`b; x:1 2; m:(1;`q); g:`g#5 6; b:10b)", "`:db/t/")]);
+    let written = current(&table);
+    assert_eq!(written.len(), 1);
+    check(&mut c, &[
+        ("`:db/t/ upsert row[`c; 3; 2.5; 5; 1b]", "`:db/t/"),
+        ("`:db/t insert .Q.en[`:db] ([] s:`a`d; x:4 5; m:(\"hi\"; 7 8); g:6 7; b:01b)", "3 4"),
+        (".[`:db/t/; (); ,; row[`b; 6; `z; 5; 0b]]", "`:db/t/"),
+        ("r: get `:db/t; (value r`s; r`x; r`g; r`b)", "(`a`b`c`a`d`b;1 2 3 4 5 6;`g#5 6 5 6 7 5;101010b)"),
+        ("r`m", "(1;`q;2.5;\"hi\";7 8;`sym$`z)"),
+        // a column by itself, and a query of the file, are of the same rows
+        ("(get `:db/t/x; count get `:db/t/s; exec x from `:db/t where g=5)", "(1 2 3 4 5 6;6;1 3 6)"),
+    ]);
+    let added = current(&table);
+    assert_eq!((added[0], added[1], added.len()), (written[0], 6, 7));
+    // what an addition that stopped part way left past the end is not read, and is written over
+    let column = kixdb::storage::table_files(&table).join("x");
+    std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&column).unwrap(), &[0xff; 100]).unwrap();
+    check(&mut c, &[
+        ("(count get `:db/t; get `:db/t/x)", "(6;1 2 3 4 5 6)"),
+        ("`:db/t/ upsert row[`a; 7; 1; 5; 1b]; get `:db/t/x", "1 2 3 4 5 6 7"),
+        // rows that cannot be added are refused as before
+        ("`:db/t/ upsert row[`a; 8.5; 1; 5; 1b]", "'type"),
+        ("`:db/t insert (`nowhere; 8; 1; 5; 1b)", "'cast"),
+        ("count get `:db/t", "7"),
+    ]);
+    // setting or amending one column of a table that has been added to writes the table whole first
+    check(&mut c, &[("`:db/t/x set 10 * get `:db/t/x; (get `:db/t/x; count get `:db/t)", "(10 20 30 40 50 60 70;7)")]);
+    one_version(&table);
+    check(&mut c, &[("`:db/t/ upsert row[`a; 80; 1; 5; 1b]; @[`:db/t/x; 0; :; 99]; get `:db/t/x", "99 20 30 40 50 60 70 80")]);
+    one_version(&table);
+    // as does removing a file of it, so that it can be removed file by file
+    check(&mut c, &[("`:db/t/ upsert row[`a; 90; 1; 5; 1b]; hdel each ` sv' `:db/t ,' key `:db/t; hdel `:db/t; key `:db/t", "()")]);
+}
+
+#[test]
+fn some_rows_are_added_by_writing_the_table_whole() {
+    let (dir, mut c) = workspace();
+    let table = dir.path().join("db/t");
+    // an attribute that an addition drops: the table is written whole once, and added to from then on
+    check(&mut c, &[("`:db/t/ set ([] a: `s#1 2 3; b: \"abc\"); `:db/t/ upsert ([] a: enlist 4; b: \"d\"); exec a from meta `:db/t", "``")]);
+    one_version(&table);
+    check(&mut c, &[
+        ("`:db/t/ upsert ([] a: enlist 0; b: \"e\"); `:db/t/ upsert (5; \"f\"); `:db/t/ upsert `a`b!(6; \"g\")", "`:db/t/"),
+        // a column that the rows leave out is given nulls
+        ("`:db/t/ upsert ([] b: \"h\"; other: enlist 1); get `:db/t", "+`a`b!(1 2 3 4 0 5 6 0N;\"abcdefgh\")"),
+    ]);
+    assert_eq!(current(&table)[1], 8);
+    // a column of strings has the lengths of all of them before their text, so each addition writes the table
+    check(&mut c, &[("w: ([] w: (\"ab\"; \"cd\")); `:db/w/ set w; `:db/w/ upsert w; exec w from `:db/w", "(\"ab\";\"cd\";\"ab\";\"cd\")")]);
+    one_version(&dir.path().join("db/w"));
+    // a missing item of a mixed column is what the rest of it says it is
+    check(&mut c, &[("`:db/m/ set ([] x: 1 2; m: (1 2; enlist 3)); `:db/m/ upsert enlist[`x]!enlist 3; (get `:db/m)`m", "(1 2;,3;`long$())")]);
+    one_version(&dir.path().join("db/m"));
+}
+
+#[test]
+fn rows_added_to_a_table_that_cannot_be_read_do_not_replace_it() {
+    let (dir, mut c) = workspace();
+    check(&mut c, &[("`:db/t/ set ([] x: 1 2; y: 3 4); `:db/f set ([] x: 1 2)", "`:db/f")]);
+    let table = dir.path().join("db/t");
+    let named = current(&table);
+    std::fs::remove_file(kixdb::storage::table_files(&table).join("y")).unwrap();
+    std::fs::write(dir.path().join("db/f"), b"damaged").unwrap();
+    check(&mut c, &[
+        ("`:db/t/ upsert ([] x: enlist 9; y: enlist 9)", "'os"),
+        ("`:db/f upsert ([] x: enlist 9)", "'os"),
+        ("get `:db/t/x", "1 2"),
+    ]);
+    assert_eq!(current(&table), named);
+    assert_eq!(std::fs::read(dir.path().join("db/f")).unwrap(), b"damaged");
+}
+
+#[test]
+fn earlier_versions_cannot_write_a_table_that_rows_have_been_added_to() {
+    let (dir, mut c) = workspace();
+    let table = dir.path().join("db/t");
+    // the file that earlier versions write and then rename to `.current`
+    let theirs = table.join(".current.new");
+    check(&mut c, &[("`:db/t/ set ([] x: 1 2); `:db/t/ upsert ([] x: enlist 3); get `:db/t/x", "1 2 3")]);
+    // it cannot be written, also after the directory in its place has been lost and rows are added again
+    for rows in ["1 2 3 4", "1 2 3 4 5"] {
+        assert!(theirs.is_dir() && std::fs::write(&theirs, b"7").is_err());
+        std::fs::remove_dir(&theirs).unwrap();
+        check(&mut c, &[(&format!("`:db/t/ upsert ([] x: enlist 1 + count get `:db/t); get `:db/t/x"), rows)]);
+    }
+    // a table written whole is theirs to write again
+    check(&mut c, &[("`:db/t/ set ([] x: 1 2)", "`:db/t/")]);
+    one_version(&table);
+    // a file there already may be about to be renamed: the rows are added by writing the table whole, which removes it
+    std::fs::write(&theirs, b"7").unwrap();
+    check(&mut c, &[("`:db/t/ upsert ([] x: enlist 3); get `:db/t/x", "1 2 3")]);
+    one_version(&table);
+    check(&mut c, &[("`:db/t/ upsert ([] x: enlist 4); get `:db/t/x", "1 2 3 4")]);
+    assert!(theirs.is_dir() && current(&table)[1] == 4);
+}
+
+#[test]
+fn mounted_partitions_see_rows_added_to_them() {
+    let (dir, mut c) = workspace();
+    let table = dir.path().join("db/2026.01.01/t");
+    c.eval("add: {[s;v] `:db/2026.01.01/t/ upsert .Q.en[`:db] ([] sym: enlist s; v: enlist v)}").unwrap();
+    // the first addition drops the `p#` that `.Q.dpft` gave `sym`
+    check(&mut c, &[("t: ([] sym: `b`a; v: 1 2); .Q.dpft[`:db; 2026.01.01; `sym; `t]; add[`c; 3]; system \"x t\"; system \"l db\"; count t", "3")]);
+    for (mapped, rows) in [(false, 4), (true, 6)] {
+        if mapped {
+            c.eval(".Q.MAP[]").unwrap();
+        }
+        check(&mut c, &[("exec sum v from t where sym in `a`c, v < 4", "5")]);
+        for v in rows..rows + 2 {
+            c.eval(&format!("add[`d; {v}]")).unwrap();
+            check(&mut c, &[(&format!("(count t; .Q.cn t; exec last v from t where sym = `d; exec last sym from t)"), &format!("({v};,{v};{v};`sym$`d)"))]);
+        }
+    }
+    assert_eq!(current(&table)[1], 7);
+}
+
+#[test]
+fn others_see_added_rows_whole_also_when_the_writer_is_killed() {
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db").display().to_string().replace('\\', "/");
+    // every row holds its number, as numbers and as a symbol, and rows come ten at a time
+    let add = format!("t: `$\":{db}/2026.01.01/t/\"\nadd: {{[] n: count get t; v: n + til 10; t upsert ([] x: v; s: `$string v; y: v)}}");
+    let process = |statement: &str| -> Child {
+        let mut shell = Command::new(env!("CARGO_BIN_EXE_kix")).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        shell.stdin.take().unwrap().write_all(format!("{add}\n{statement};\n").as_bytes()).unwrap();
+        shell
+    };
+    assert!(process("t set ([] x: til 10; s: `$string til 10; y: til 10)").wait().unwrap().success());
+    let whole = "(exec all (x = i) & (y = i) & s = `$string i from t; 0 = (count t) mod 10)";
+    for mapped in [false, true] {
+        let mut c = Server::new().connect();
+        c.eval(&format!("system \"l {db}\"")).unwrap();
+        if mapped {
+            c.eval(".Q.MAP[]").unwrap();
+        }
+        let rows = |c: &mut Connection| c.eval("count t").unwrap().to_string().parse::<usize>().unwrap();
+        for _ in 0..3 {
+            let (before, start) = (rows(&mut c), Instant::now());
+            let mut writer = process("{add[]} each til 1000000");
+            while rows(&mut c) < before + 100 {
+                check(&mut c, &[(whole, "11b")]);
+                assert!(start.elapsed() < Duration::from_secs(60));
+            }
+            writer.kill().unwrap();
+            writer.wait().unwrap();
+            let left = rows(&mut c);
+            check(&mut c, &[(whole, "11b")]);
+            assert!(process("add[]").wait().unwrap().success());
+            check(&mut c, &[(whole, "11b")]);
+            assert_eq!(rows(&mut c), left + 10);
+        }
+    }
+    // all but the first of the additions were to the ends of the files
+    assert_eq!(current(&dir.path().join("db/2026.01.01/t")).len(), 5);
 }
 
 #[test]

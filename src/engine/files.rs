@@ -333,6 +333,13 @@ impl Engine<'_> {
         }
     }
 
+    /// Whether `name` names a file that is there, or a splayed table. (A directory without one, as is made to be
+    /// locked, is neither.)
+    pub(crate) fn file_is_there(&self, name: SymId) -> bool {
+        let path = resolve(name).strip_prefix(':').and_then(|file| storage::path_of(self.ws, &K::sym(file)).ok());
+        path.is_some_and(|path| path.is_file() || storage::is_splayed(&path))
+    }
+
     /// The lock to hold while what `name` holds is read and written again, where it names a file.
     pub(crate) fn lock_file(&self, name: SymId) -> KResult<Option<storage::DirLock>> {
         let Some(file) = resolve(name).strip_prefix(':') else { return Ok(None) };
@@ -370,6 +377,7 @@ impl Engine<'_> {
                 fs::remove_dir(path)?;
             }
         } else {
+            let (path, _table) = storage::settle(&path, storage::syncs(self.ws))?;
             fs::remove_file(path)?;
         }
         hsym(x)

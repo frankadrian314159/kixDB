@@ -70,16 +70,17 @@ versions returned the table unchanged, and saved plain symbols.)
 
 ```
 ref/
-  .current      the number of the version in use: 1795874400123456
+  .current      the number of the version in use: 1795874400123456 (and see Adding rows)
   .v1795874400123456/    .d (the names of the columns) and one file per column
   .lock         held by the process that is writing the table
 ```
 
-Writing a table (`set`, `.Q.dpft`, `` `:ref/ upsert rows ``, a sort or an amendment of the whole) makes a new version
-beside the one in use, then replaces `.current` by one that names it, and removes the old version. So:
+Writing a table (`set`, `.Q.dpft`, a sort or an amendment of the whole) makes a new version beside the one in use, then
+replaces `.current` by one that names it, and removes the old version. [Adding rows](#adding-rows) changes the version
+in use. Either way:
 
-* A query, in this process or another, gets a table's columns in a partition all from one version, without waiting for
-  writers. A process that reads a database that another writes needs no `\l` to see new versions of the partitions it
+* A query, in this process or another, gets a table's columns in a partition all as one write left them, without waiting
+  for writers. A process that reads a database that another writes needs no `\l` to see new versions of the partitions it
   has mounted, also under `.Q.MAP`; it does need one to see new partitions, tables or columns.
 * One process [changes a table at a time](#changes-by-several-processes).
 * Each table in each partition changes by itself: a query may find one partition written and the next not yet.
@@ -88,12 +89,39 @@ beside the one in use, then replaces `.current` by one that names it, and remove
 
 q code names a file of a table by its place in the table's directory, as in `` get `:ref/price `` or
 ``` `:ref/.d set `sym`price ```: it is the file of the version in use. Setting one column that way changes that file
-alone, in that version. `key` lists the files of the version in use, and a table is removed by `hdel` of each of them and
-then of the directory.
+alone, in that version (after writing the table whole, if rows have been added to it, as `hdel` of a file does too).
+`key` lists the files of the version in use, and a table is removed by `hdel` of each of them and then of the
+directory.
 
 Tables written by earlier versions of kixdb, with their files in the table's directory, are read as they are and become
 versioned when they are next written whole. **Earlier versions do not find versioned tables**, and other programs that
 open column files must follow `.current`.
+
+#### Adding rows
+
+`upsert` and `insert` to a splayed table by its file name, and `` .[`:ref/; (); ,; rows] ``, write the new rows to the
+ends of the column files, so that they cost what the new rows do, not what the table holds. `.current` then says how
+many rows the table has and how many bytes of each column's file hold them:
+
+```
+1795874400123456 1000003 8000038 8000038      the version, the rows, then the bytes of each column in the order of .d
+```
+
+It is replaced once the rows are written, so a reader finds all of them or none, and what an addition that failed left
+past those bytes is not read and is written over by the next.
+
+* The number of rows at the start of a column file stays what it was when the version was written. Other programs that
+  read column files must take it from `.current`, and `read1` and `hcount` give a file as it is.
+* **Upgrade every process that shares a database.** Earlier versions of kixdb neither read nor write a table that rows
+  have been added to: they signal `'os`. Writing the table whole (`set`) with this version makes it theirs again.
+* Such a table's directory holds an empty directory, `.current.new`, which is what stops their writes. Without it they
+  would take the table not to be there, and an `upsert` or `insert` would **replace it with the new rows**: copy a
+  database with a tool that keeps empty directories (adding rows makes it again). Each write that it stops leaves a `.v`
+  directory, which the next whole write removes.
+* These write the table whole instead, as every addition did before: a column with `` `s# ``, `` `u# `` or `` `p# ``
+  (the attribute is dropped, so this happens once); a column of [strings](#columns-of-strings) (every time); rows that
+  would change a column's type, or that leave out a column of mixed values; a table that keeps no versions yet; and one
+  with a file named `.current.new`, left by an earlier version (once).
 
 #### Changes by several processes
 
@@ -112,15 +140,16 @@ verbs on a name (`` `x xasc `:db/t ``), appending by handle, and `.Q.en` and `.Q
 
 #### What a failure leaves
 
-A writer that stops part way (a crash, a power cut, a full disk) leaves the version that was in use, and the next write
-removes what was left of the new one. Every file of a new version is flushed to the disk before `.current` names it,
-and so is a value saved to a file of its own, so that this holds when the machine fails too, as far as the disk and the
-file system keep what they report as written. Text and bytes written by `0:` and `1:`, and items added to a log, are not
-flushed. `kix-serve --no-sync` flushes none of this: a failure of the machine can then leave a damaged table or file.
+A writer that stops part way (a crash, a power cut, a full disk) leaves the table as it was, and the next write removes
+or writes over what was left. Every file of a new version, and every addition to one, is flushed to the disk before
+`.current` names it, and so is a value saved to a file of its own, so that this holds when the machine fails too, as
+far as the disk and the file system keep what they report as written. Text and bytes written by `0:` and `1:`, and
+items added to a log, are not flushed. `kix-serve --no-sync` flushes none of this: a failure of the machine can then leave a damaged table or file.
 
 ### A file by its name
 
-A file symbol can stand where the name of a global does. The whole file is read, and written again when it changes.
+A file symbol can stand where the name of a global does. The whole file is read, and written again when it changes
+(except where [rows are added](#adding-rows) to a splayed table).
 
 ```q
 select from `:ref where v > 1     / also exec, cols, meta
@@ -241,6 +270,6 @@ whose partitions belong to it too.
   cached `O(1)` hash, run-range, and inverted indexes. A column keeps `` `g# `` as it is added to (`insert`, `,:`); its
   index is built the second time the column is looked in without having changed.
 * Splayed and partitioned column files are read through read-only OS memory mappings (`Mmap`), extracting only the
-  surviving rows when filtered. A file is never rewritten where it is, so a query that is reading it is not disturbed
-  (see [A splayed table on disk](#a-splayed-table-on-disk)). Another program that rewrites mapped files must replace
-  them too.
+  surviving rows when filtered. What a file holds is never rewritten where it is, so a query that is reading it is not
+  disturbed (see [A splayed table on disk](#a-splayed-table-on-disk)). Another program that rewrites mapped files must
+  replace them too.

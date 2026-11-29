@@ -2281,6 +2281,12 @@ impl<'a> Engine<'a> {
                 K::Sym(s) => self.lock_file(*s)?,
                 _ => None,
             };
+            // `.[`:t/; (); ,; rows]` adds to the column files of a splayed table
+            if let (".", K::Sym(s), 0, K::Func(Func::Prim(join)), Some(rows)) = (op, &v[0], v[1].count(), &v[2], v.get(3)) {
+                if resolve(*join) == "," && self.add_on_disk(*s, rows, true)?.is_some() {
+                    return Ok(v[0].clone());
+                }
+            }
             let base = if let K::Sym(s) = &v[0] {
                 inplace_sym = Some(*s);
                 self.held(*s)?

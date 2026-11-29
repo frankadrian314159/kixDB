@@ -991,9 +991,12 @@ impl<'a> Engine<'a> {
             return self.in_root(|engine| engine.add_rows(name, rows, upsert));
         }
         let _lock = self.lock_file(name)?;
+        if let Some(done) = self.add_on_disk(name, rows, false)? {
+            return Ok(done);
+        }
         let current = match self.get_var(name) {
-            // a table that is not there yet is made of the rows
-            Err(e) if e.signal != "stop" && matches!(rows, K::Table(_) | K::KeyedTable(_)) => {
+            // a table that is not there yet is made of the rows (one that is there but cannot be read is left as it is)
+            Err(e) if e.signal != "stop" && matches!(rows, K::Table(_) | K::KeyedTable(_)) && !self.file_is_there(name) => {
                 self.set_global(name, rows.clone())?;
                 return Ok((0, rows.count()));
             }
@@ -1012,6 +1015,21 @@ impl<'a> Engine<'a> {
         let (table, start, added) = self.append_to_table(&table, rows, upsert)?;
         self.set_global(name, table)?;
         Ok((start, added))
+    }
+
+    /// Add `rows` to the ends of the column files of the splayed table that the file `name` holds, reading none of its
+    /// rows: the rows it had and how many came. `None`, with nothing changed, where it has to be read and written whole,
+    /// and with `joined` (`,`) also for a table of other columns. The caller holds the file's lock.
+    pub(crate) fn add_on_disk(&mut self, name: SymId, rows: &K, joined: bool) -> KResult<Option<(usize, usize)>> {
+        let Some(file) = resolve(name).strip_prefix(':') else { return Ok(None) };
+        let path = crate::storage::path_of(self.ws, &K::sym(file))?;
+        let Some(schema) = crate::storage::appendable_schema(&path) else { return Ok(None) };
+        if joined && !matches!(rows, K::Table(t) if t.cols == schema.cols) {
+            return Ok(None);
+        }
+        let (incoming, _) = self.incoming_rows(&K::Table(Arc::new(schema)), rows)?;
+        let had = crate::storage::append_splayed(&path, &incoming, crate::storage::syncs(self.ws))?;
+        Ok(had.map(|had| (had, incoming.nrows())))
     }
 
     /// `` `t insert rows ``
