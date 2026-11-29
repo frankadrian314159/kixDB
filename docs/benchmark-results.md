@@ -1,5 +1,28 @@
 # Benchmark results: scale factor 0.3
 
+## Typed loops for more verbs
+
+Measured 2026-11-29 on mains power: commit `df6b6e2` and the change below, run back to back, **one run each**. `div`,
+`mod`, adding and subtracting times and spans, `?[c;a;b]`, `^`, casts between numbers and reading numbers and times
+from text now work through whole vectors ([typed.rs](../src/engine/typed.rs)) instead of making an atom of every item;
+`inter` and `except` compare values as `in` does; `xgroup` groups as `by` does; `#`, `_`, `sublist` and `cut` copy a
+range instead of listing its row numbers. Their results did not change: about 17,000 expressions gave the same answers
+on both builds. Milliseconds, on 10,000,000 items unless said:
+
+| Operation | Before | now |
+| --- | ---: | ---: |
+| `a div 7` / `a mod 7` | 310 / 324 | 26 / 26 |
+| timestamps plus spans / plus one span / less timestamps | 350 / 279 / 345 | 13 / 11 / 10 |
+| times plus a number / less times | 330 / 456 | 23 / 43 |
+| `?[c;a;0]` / `?[c;f;g]` of floats | 465 / 477 | 17 / 18 |
+| `0 ^ f` / `0f ^ f`, 10 floats null | 800 / 712 | 16 / 16 |
+| `` `float$ `` longs / `` `long$ `` floats / `` `int$ `` longs | 277 / 1,049 / 353 | 18 / 25 / 25 |
+| `"J"$` / `"F"$` 1,000,000 strings | 93 / 108 | 22 / 24 |
+| `a inter b` / `a except b`, `b` half of `a` | 4,990 / 5,020 | 28 / 24 |
+| `xgroup`, 1,000,000 rows of 1,000 keys | 115 | 16 |
+| `5000000#a` / `10_a`, 20 times | 400 / 575 | 133 / 261 |
+| `1000 cut a`, 20 times | 982 | 946 |
+
 ## Before and after the performance work
 
 Measured 2026-11-29 on mains power, on the machine described under [Setup](#setup): commit `fcb1340`, from before the

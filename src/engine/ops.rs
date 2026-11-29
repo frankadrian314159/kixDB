@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::ops::Range;
+use crate::engine::typed;
 use crate::engine::{builtins, rows};
 use crate::engine::rows::Set as SetOp;
 use crate::engine::par;
@@ -2342,8 +2343,8 @@ pub fn eval_binary_prim(op: &str, lhs: &K, rhs: &K) -> KResult<K> {
         "-" => arith_op(lhs, rhs, ArithOp::Sub),
         "*" => arith_op(lhs, rhs, ArithOp::Mul),
         "%" => float_arith_op(lhs, rhs, |a, b| a / b),
-        "div" => broadcast_atoms(lhs, rhs, |a, b| div_mod(a, b, true)),
-        "mod" => broadcast_atoms(lhs, rhs, |a, b| div_mod(a, b, false)),
+        "div" => div_mod_op(lhs, rhs, true),
+        "mod" => div_mod_op(lhs, rhs, false),
         "xexp" => float_arith_op(lhs, rhs, f64::powf),
         "xlog" => float_arith_op(lhs, rhs, |base, v| v.ln() / base.ln()),
         "&" | "and" => minmax_bin_op(lhs, rhs, true),
@@ -2445,6 +2446,14 @@ pub fn choose(c: &K, a: &K, b: &K) -> KResult<K> {
         K::Vector(_) => Err(KError::length("?[c;a;b] needs lists as long as the booleans")),
         atom => Ok(atom.clone()),
     };
+    // two lists, or items, of one simple type are chosen from by a loop of their own
+    let list = |x: &K| match x {
+        K::Vector(v) => (v.len() == flags.len()).then(|| v.clone()),
+        atom => atom.is_atom().then(|| ColVec::from_atoms(vec![atom.clone()])),
+    };
+    if let Some(done) = list(a).zip(list(b)).filter(|_| !flags.is_empty()).and_then(|(a, b)| typed::select(flags, &a, &b)) {
+        return Ok(K::Vector(done));
+    }
     let chosen = flags.iter().enumerate().map(|(i, f)| item(if f { a } else { b }, i)).collect::<KResult<_>>()?;
     Ok(K::Vector(ColVec::from_atoms(chosen)))
 }
@@ -2491,14 +2500,14 @@ fn arith_atom(a: &K, b: &K, op: ArithOp) -> KResult<K> {
             return Ok(K::Date(if *d == NULL_INT || *n == NULL_INT { NULL_INT } else { d.saturating_sub(*n) }));
         }
         (ArithOp::Sub, K::Date(d1), K::Date(d2)) => {
-            return Ok(K::Int(if *d1 == NULL_INT || *d2 == NULL_INT { NULL_INT } else { d1 - d2 }));
+            return Ok(K::Int(if *d1 == NULL_INT || *d2 == NULL_INT { NULL_INT } else { d1.wrapping_sub(*d2) }));
         }
         (ArithOp::Add, K::Timestamp(p), K::Timespan(n)) | (ArithOp::Add, K::Timespan(n), K::Timestamp(p))
         | (ArithOp::Add, K::Timestamp(p), K::Long(n)) | (ArithOp::Add, K::Long(n), K::Timestamp(p)) => {
             return Ok(K::Timestamp(if *p == NULL_LONG || *n == NULL_LONG { NULL_LONG } else { p.saturating_add(*n) }));
         }
         (ArithOp::Sub, K::Timestamp(p1), K::Timestamp(p2)) => {
-            return Ok(K::Timespan(if *p1 == NULL_LONG || *p2 == NULL_LONG { NULL_LONG } else { p1 - p2 }));
+            return Ok(K::Timespan(if *p1 == NULL_LONG || *p2 == NULL_LONG { NULL_LONG } else { p1.wrapping_sub(*p2) }));
         }
         (ArithOp::Sub, K::Timestamp(p), K::Timespan(n)) | (ArithOp::Sub, K::Timestamp(p), K::Long(n)) => {
             return Ok(K::Timestamp(if *p == NULL_LONG || *n == NULL_LONG { NULL_LONG } else { p.saturating_sub(*n) }));
@@ -2526,7 +2535,7 @@ fn arith_atom(a: &K, b: &K, op: ArithOp) -> KResult<K> {
     };
     if let Some(of) = of {
         let (x, y) = (a.as_i64()?, b.as_i64()?);
-        let r = if x == NULL_LONG || y == NULL_LONG { NULL_INT } else if matches!(op, ArithOp::Add) { (x + y) as i32 } else { (x - y) as i32 };
+        let r = if x == NULL_LONG || y == NULL_LONG { NULL_INT } else if matches!(op, ArithOp::Add) { x.wrapping_add(y) as i32 } else { x.wrapping_sub(y) as i32 };
         return Ok(match of {
             K::Month(_) => K::Month(r),
             K::Minute(_) => K::Minute(r),
@@ -2649,10 +2658,15 @@ fn arith_op(lhs: &K, rhs: &K, op: ArithOp) -> KResult<K> {
             return Ok(K::Vector(ColVec::Date(Attr::None, Arc::new(out))));
         }
         Some((ColVec::Date(_, d1), ColVec::Date(_, d2))) if matches!(op, ArithOp::Sub) => {
-            let out = zip(&d1, &d2, |&a, &b| if a == NULL_INT || b == NULL_INT { NULL_INT } else { a - b });
+            let out = zip(&d1, &d2, |&a, &b| if a == NULL_INT || b == NULL_INT { NULL_INT } else { a.wrapping_sub(b) });
             return Ok(K::Vector(ColVec::Int(Attr::None, Arc::new(out))));
         }
         _ => {}
+    }
+    if !matches!(op, ArithOp::Mul) {
+        if let Some(done) = lists(lhs, rhs).and_then(|(a, b)| typed::time_arithmetic(&a, &b, matches!(op, ArithOp::Add))) {
+            return Ok(done);
+        }
     }
     broadcast_atoms(lhs, rhs, |a, b| arith_atom(a, b, op))
 }
@@ -2672,6 +2686,19 @@ fn whole(r: i64, a: &K, b: &K) -> K {
     match small(a) && small(b) {
         true => K::Int(if r == NULL_LONG { NULL_INT } else { r as i32 }),
         false => K::Long(r),
+    }
+}
+
+/// The operands of a verb as two lists (an atom as a list of one) that a loop of their types can take.
+fn lists(lhs: &K, rhs: &K) -> Option<(ColVec, ColVec)> {
+    operands(lhs, rhs).filter(|(a, b)| !a.is_empty() && !b.is_empty())
+}
+
+/// `div` or `mod`, item by item.
+fn div_mod_op(lhs: &K, rhs: &K, div: bool) -> KResult<K> {
+    match lists(lhs, rhs).and_then(|(a, b)| typed::div_mod(&a, &b, div)) {
+        Some(done) => Ok(done),
+        None => broadcast_atoms(lhs, rhs, |a, b| div_mod(a, b, div)),
     }
 }
 
@@ -2790,10 +2817,25 @@ fn fill_op(lhs: &K, rhs: &K) -> KResult<K> {
         (K::KeyedTable(_), K::KeyedTable(_)) => return crate::engine::joins::union_join(lhs, rhs),
         _ => {}
     }
+    if let Some(done) = lists(lhs, rhs).filter(|_| matches!(rhs, K::Vector(_))).and_then(|(fill, v)| fill_lists(fill, v)) {
+        return Ok(K::Vector(done));
+    }
     broadcast_atoms(lhs, rhs, |fill_val, v| {
         let (fill_val, v) = widen(fill_val, v)?;
         Ok(if v.is_null() { fill_val } else { v })
     })
+}
+
+/// `fill ^ v` by a loop, for lists of one simple type, or of numbers (the narrower of which is widened first).
+fn fill_lists(fill: ColVec, v: ColVec) -> Option<ColVec> {
+    let rank = |c: &ColVec| NUMBERS.iter().position(|n| n.0 == c.type_num());
+    let (fill, v) = match (rank(&fill), rank(&v)) {
+        (Some(x), Some(y)) if x < y => (typed::cast(NUMBERS[y].1, &fill)?, v),
+        (Some(x), Some(y)) if y < x => (fill, typed::cast(NUMBERS[x].1, &v)?),
+        _ => (fill, v),
+    };
+    let Ok(K::Vector(ColVec::Bool(_, nulls))) = unary_null(&K::Vector(v.clone())) else { return None };
+    typed::select(&nulls, &fill, &v)
 }
 
 #[derive(Clone, Copy)]
@@ -2935,7 +2977,7 @@ fn operands(lhs: &K, rhs: &K) -> Option<(ColVec, ColVec)> {
 }
 
 /// `f` of two operands element by element, one of length 1 serving every element of the other.
-fn zip<A: Sync, B: Sync, T: Send>(x: &[A], y: &[B], f: impl Fn(&A, &B) -> T + Sync) -> Vec<T> {
+pub(crate) fn zip<A: Sync, B: Sync, T: Send>(x: &[A], y: &[B], f: impl Fn(&A, &B) -> T + Sync) -> Vec<T> {
     if x.len() == y.len() {
         par::map2(x, y, f)
     } else if y.len() == 1 {
@@ -3315,8 +3357,7 @@ fn cut_op(lhs: &K, rhs: &K) -> KResult<K> {
     for i in 0..idx.len() {
         let s = idx[i].max(0) as usize;
         let e = if i + 1 < idx.len() { (idx[i + 1].max(0) as usize).min(src.len()) } else { src.len() };
-        let range: Vec<usize> = if s < e { (s..e).collect() } else { vec![] };
-        parts.push(K::Vector(src.gather(&range)));
+        parts.push(K::Vector(if s < e { src.slice(s, e - s) } else { src.slice(0, 0) }));
     }
     Ok(K::Vector(ColVec::General(Attr::None, Arc::new(parts))))
 }
@@ -3486,6 +3527,9 @@ fn cast_by_name(tname: &str, rhs: &K) -> KResult<K> {
     }
 
     if let K::Vector(cv) = rhs {
+        if let Some(done) = typed::cast(tname, cv) {
+            return Ok(K::Vector(done));
+        }
         let mut out = Vec::with_capacity(cv.len());
         for i in 0..cv.len() {
             out.push(cast_atom_by_name(tname, &cv.get_atom(i))?);
@@ -3672,21 +3716,33 @@ pub fn parse_atom_from_str(type_ch: char, s: &str) -> K {
     }
 }
 
+/// The values that `n` strings spell. They are read on several threads, except dates, which are read as this thread's
+/// `\z` says.
+fn parse_all<'a>(type_ch: char, n: usize, text: impl Fn(usize) -> Cow<'a, str> + Sync) -> K {
+    let item = |i: usize| parse_atom_from_str(type_ch, &text(i));
+    if type_ch == 'd' || n == 0 {
+        return K::Vector(ColVec::from_atoms((0..n).map(item).collect()));
+    }
+    macro_rules! into {
+        ($($letter:literal $variant:ident),*) => {
+            match type_ch {
+                $($letter => ColVec::$variant(Attr::None, Arc::new(par::tabulate(n, |i| match item(i) {
+                    K::$variant(v) => v,
+                    _ => unreachable!("text read as a type gives one"),
+                }))),)*
+                _ => ColVec::from_atoms(par::tabulate(n, item)),
+            }
+        };
+    }
+    K::Vector(into!('h' Short, 'i' Int, 'j' Long, 'e' Real, 'f' Float, 'p' Timestamp, 't' Time))
+}
+
 fn parse_from_string_type(type_ch: char, rhs: &K) -> KResult<K> {
     match rhs {
         K::Char(c) => Ok(parse_atom_from_str(type_ch, &(*c as char).to_string())),
         K::Vector(ColVec::Char(_, bs)) => Ok(parse_atom_from_str(type_ch, &String::from_utf8_lossy(bs))),
-        K::Vector(ColVec::Strings(_, s)) => {
-            Ok(K::Vector(ColVec::from_atoms(s.iter().map(|b| parse_atom_from_str(type_ch, &String::from_utf8_lossy(b))).collect())))
-        }
-        K::Vector(ColVec::General(_, xs)) => {
-            let mut out = Vec::with_capacity(xs.len());
-            for x in xs.iter() {
-                let s = x.as_str().unwrap_or_default();
-                out.push(parse_atom_from_str(type_ch, &s));
-            }
-            Ok(K::Vector(ColVec::from_atoms(out)))
-        }
+        K::Vector(ColVec::Strings(_, s)) => Ok(parse_all(type_ch, s.len(), |i| String::from_utf8_lossy(s.get(i)))),
+        K::Vector(ColVec::General(_, xs)) => Ok(parse_all(type_ch, xs.len(), |i| xs[i].as_str().unwrap_or_default().into())),
         _ => Err(KError::ty("uppercase parse cast expects string or list of strings")),
     }
 }
@@ -4578,23 +4634,8 @@ fn xgroup_op(lhs: &K, rhs: &K) -> KResult<K> {
     }
     let v_idx: Vec<usize> = (0..flip.ncols()).filter(|i| !k_idx.contains(i)).collect();
 
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut first_rows: Vec<usize> = Vec::new();
-    let mut map: HashMap<Vec<u8>, usize> = HashMap::new();
-    for r in 0..flip.nrows() {
-        let mut hk = Vec::new();
-        for &ki in &k_idx {
-            hk.extend_from_slice(&flip.vals[ki].get_atom(r).hash_key());
-        }
-        if let Some(&gid) = map.get(&hk) {
-            groups[gid].push(r);
-        } else {
-            let gid = groups.len();
-            map.insert(hk, gid);
-            first_rows.push(r);
-            groups.push(vec![r]);
-        }
-    }
+    let keys: Vec<ColVec> = k_idx.iter().map(|&ki| flip.vals[ki].clone()).collect();
+    let (first_rows, groups) = group_rows(&keys, flip.nrows());
     let keys_flip = Flip {
         cols: key_cols,
         vals: k_idx.iter().map(|&ki| flip.vals[ki].gather(&first_rows)).collect(),
@@ -4625,6 +4666,13 @@ fn set_op(lhs: &K, rhs: &K, kind: SetOp) -> KResult<K> {
     let (K::Vector(va), K::Vector(vb)) = (&a, &b) else {
         return Err(KError::ty("inter/union/except expects vectors"));
     };
+    // lists of one fixed-width type are told apart by their bits, as `in` does
+    let bits = va.type_num() == vb.type_num() && !matches!(va, ColVec::Enum(..)) && va.key_bits().is_some() && vb.key_bits().is_some();
+    if bits && !matches!(kind, SetOp::Union) {
+        let K::Vector(ColVec::Bool(_, found)) = in_op(&a, &b)? else { unreachable!("`in` of a list gives booleans") };
+        let found = if matches!(kind, SetOp::Inter) { (*found).clone() } else { found.not() };
+        return Ok(K::Vector(va.gather(&par::true_rows(&found))));
+    }
     match kind {
         SetOp::Union => distinct_op(&K::Vector(va.concat(vb))),
         SetOp::Inter => {

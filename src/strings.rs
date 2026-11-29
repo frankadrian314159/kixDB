@@ -74,6 +74,13 @@ impl Strings {
         (b0, b1)
     }
 
+    /// The `len` strings from `start`.
+    pub fn slice(&self, start: usize, len: usize) -> Strings {
+        let (from, to) = self.slice_bounds(start, start + len);
+        let ends = self.ends[start..start + len].iter().map(|end| end - from as u64).collect();
+        Strings { ends, bytes: self.bytes[from..to].to_vec() }
+    }
+
     pub fn end_at(&self, i: usize) -> u64 {
         self.ends[i]
     }

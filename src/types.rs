@@ -94,7 +94,8 @@ pub fn format_month(months: i32) -> String {
     } else if months == NINF_INT {
         "-0Wm".into()
     } else {
-        let total = 2000 * 12 + months;
+        // (a month far enough off wraps round, as it does in sums)
+        let total = (2000 * 12i32).wrapping_add(months);
         let y = total.div_euclid(12);
         let m = total.rem_euclid(12) + 1;
         format!("{y:04}.{m:02}m")
@@ -809,6 +810,21 @@ impl ColVec {
         out
     }
 
+    /// The `len` items from `start`, which are there.
+    pub fn slice(&self, start: usize, len: usize) -> ColVec {
+        macro_rules! part {
+            ($($variant:ident),*) => {
+                match self {
+                    $(ColVec::$variant(_, v) => ColVec::$variant(Attr::None, Arc::new(v[start..start + len].to_vec())),)*
+                    ColVec::Bool(_, v) => ColVec::Bool(Attr::None, Arc::new(v.slice(start, len))),
+                    ColVec::Strings(_, s) => ColVec::of_strings(Attr::None, s.slice(start, len)),
+                    ColVec::Enum(tag, v) => ColVec::Enum(tag.clone(), Box::new(v.slice(start, len))),
+                }
+            };
+        }
+        part!(General, Guid, Byte, Short, Int, Long, Real, Float, Char, Sym, Timestamp, Month, Date, Datetime, Timespan, Minute, Second, Time)
+    }
+
     pub fn take(&self, n: i64) -> ColVec {
         let len = self.len();
         if n == 0 {
@@ -819,13 +835,8 @@ impl ColVec {
             // kdb+: taking from an empty vector fills with typed nulls
             return self.gather(&vec![usize::MAX; un]);
         }
-        if let ColVec::Bool(_, v) = self {
-            if n > 0 && un <= len {
-                return ColVec::Bool(Attr::None, Arc::new(v.slice(0, un)));
-            }
-            if n < 0 && un <= len {
-                return ColVec::Bool(Attr::None, Arc::new(v.slice(len - un, un)));
-            }
+        if un <= len {
+            return self.slice(if n > 0 { 0 } else { len - un }, un);
         }
         let mut idx = Vec::with_capacity(un);
         if n > 0 {
@@ -851,13 +862,7 @@ impl ColVec {
         if un >= len {
             return self.gather(&[]);
         }
-        if let ColVec::Bool(attr, v) = self {
-            let start = if n > 0 { un } else { 0 };
-            let kept = if *attr == Attr::Sorted { Attr::Sorted } else { Attr::None };
-            return ColVec::Bool(kept, Arc::new(v.slice(start, len - un)));
-        }
-        let range: Vec<usize> = if n > 0 { (un..len).collect() } else { (0..len - un).collect() };
-        let mut out = self.gather(&range);
+        let mut out = self.slice(if n > 0 { un } else { 0 }, len - un);
         if self.attr() == Attr::Sorted {
             out.set_attr_unchecked(Attr::Sorted);
         }
@@ -1297,14 +1302,10 @@ impl Flip {
     }
 
     pub fn take(&self, n: i64) -> Flip {
-        if n >= 0 && (n as usize) <= self.nrows() {
-            let idx: Vec<usize> = (0..n as usize).collect();
-            return self.gather(&idx);
-        }
-        if n < 0 && (n.unsigned_abs() as usize) <= self.nrows() {
-            let un = n.unsigned_abs() as usize;
-            let idx: Vec<usize> = (self.nrows() - un..self.nrows()).collect();
-            return self.gather(&idx);
+        let un = n.unsigned_abs() as usize;
+        if un <= self.nrows() {
+            let start = if n >= 0 { 0 } else { self.nrows() - un };
+            return Flip { cols: self.cols.clone(), vals: self.vals.iter().map(|v| v.slice(start, un)).collect() };
         }
         Flip {
             cols: self.cols.clone(),

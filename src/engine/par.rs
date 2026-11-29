@@ -39,6 +39,14 @@ pub fn map<A: Sync, T: Send>(items: &[A], f: impl Fn(&A) -> T + Sync) -> Vec<T> 
     }
 }
 
+/// `f` of each number below `n`.
+pub fn tabulate<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    match split(n) {
+        false => (0..n).map(f).collect(),
+        true => (0..n).into_par_iter().with_min_len(PIECE).map(&f).collect(),
+    }
+}
+
 /// `f` of every pair of items at the same place of `x` and `y`, which are equally long.
 pub fn map2<A: Sync, B: Sync, T: Send>(x: &[A], y: &[B], f: impl Fn(&A, &B) -> T + Sync) -> Vec<T> {
     match split(x.len()) {
