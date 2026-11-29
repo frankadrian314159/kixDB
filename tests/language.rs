@@ -36,6 +36,18 @@ fn a_list_of_months_needs_one_letter_and_text_that_is_not_utf8_signals() {
 }
 
 #[test]
+fn a_call_starts_with_no_locals_of_an_earlier_one() {
+    check(&[
+        // a name that a call does not assign is the global's, whatever an earlier call, or one that failed, assigned
+        ("v: `global; f: {[a] if[a; v: 1]; v}; (f 1b; f 0b; f 1b; f 0b)", "(1;`global;1;`global)"),
+        ("w: 7; k: {[x] w: x; 'boom}; m: {w}; @[k; 5; {x}]; m[]", "7"),
+        // calls inside calls each have their own
+        ("h: {b: 99; b}; g: {[a] b: a; h[]; (b; h[]; b)}; g 1", "1 99 1"),
+        ("fib: {$[x<2; x; fib[x-1] + fib x-2]}; (fib 15; fib each 5 6 7)", "(610;5 8 13)"),
+    ]);
+}
+
+#[test]
 fn quote_with_brackets_composes_two_functions() {
     check(&[
         ("'[neg; sum] 1 2 3", "-6"),
