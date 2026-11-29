@@ -330,10 +330,15 @@ pub enum Write {
     Change(crate::delta::Changes),
 }
 
+/// The locals of a call.
+pub(crate) type Frame = foldhash::HashMap<SymId, K>;
+
 pub struct Engine<'a> {
     pub ws: &'a mut Workspace,
     pub session: &'a mut SessionState,
-    pub(crate) locals: Vec<HashMap<SymId, K>>,
+    pub(crate) locals: Vec<Frame>,
+    /// Emptied frames of calls that have ended, for later calls to use.
+    spare: Vec<Frame>,
     table_scopes: Vec<TableScope>,
     /// The lambdas being called, innermost last.
     running: Vec<Arc<Lambda>>,
@@ -370,6 +375,7 @@ impl<'a> Engine<'a> {
             ws,
             session,
             locals: Vec::new(),
+            spare: Vec::new(),
             table_scopes: Vec::new(),
             running: Vec::new(),
             backtrace: Vec::new(),
@@ -1806,7 +1812,7 @@ impl<'a> Engine<'a> {
                 vals.len()
             )));
         }
-        let mut frame = HashMap::with_capacity(lam.params.len() + 4);
+        let mut frame = self.spare.pop().unwrap_or_default();
         for (p, v) in lam.params.iter().zip(vals.iter()) {
             frame.insert(*p, v.clone());
         }
@@ -1830,7 +1836,10 @@ impl<'a> Engine<'a> {
             }
         }
 
-        self.locals.pop();
+        if let Some(mut frame) = self.locals.pop() {
+            frame.clear();
+            self.spare.push(frame);
+        }
         self.table_scopes = saved_tscope;
         self.session.current_ns = saved_ns;
         match err {

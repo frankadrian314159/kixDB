@@ -1,5 +1,27 @@
 # Benchmark results: scale factor 0.3
 
+## Function calls
+
+Measured 2026-11-29 on mains power: commit `f2577d0` and the change below, run back to back, **one run each**. A call
+now takes the map that holds its locals from calls that have ended ([mod.rs](../src/engine/mod.rs)) instead of making
+one, and the map hashes names with the faster function used elsewhere. Milliseconds:
+
+| Workload | Before | now |
+| --- | ---: | ---: |
+| 1,000,000 calls of `{x+1}` | 440 | 359 |
+| 1,000,000 calls with 2 arguments and 2 locals | 762 | 642 |
+| 1,000,000 calls from `each` | 367 | 293 |
+| 1,000,000 calls from `/` | 416 | 319 |
+| `fib 24`, three times | 308 | 280 |
+| 1,000,000 calls of a function of a namespace | 450 | 409 |
+| a loop that reads and writes locals 3,000,000 times | 492 | 396 |
+| 1,000,000 of `1+1`, which calls nothing | 100 | 103 |
+
+The same build before this change took 397 ms for the first row in an earlier session, so differences of about 10% are
+within what runs vary by. A call still costs about 0.25 microseconds more than a primitive; where that goes was not
+broken down. A `Vec` searched in turn in place of the map was a little faster still in a trial, but would slow functions
+with very many locals, which was not measured.
+
 ## Typed loops for more verbs
 
 Measured 2026-11-29 on mains power: commit `df6b6e2` and the change below, run back to back, **one run each**. `div`,
