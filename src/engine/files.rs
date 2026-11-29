@@ -333,11 +333,20 @@ impl Engine<'_> {
         }
     }
 
+    /// The lock to hold while what `name` holds is read and written again, where it names a file.
+    pub(crate) fn lock_file(&self, name: SymId) -> KResult<Option<storage::DirLock>> {
+        let Some(file) = resolve(name).strip_prefix(':') else { return Ok(None) };
+        self.ws.writable()?;
+        let path = storage::path_of(self.ws, &K::sym(file))?;
+        storage::lock_for(&path, file.ends_with(['/', '\\']), storage::syncs(self.ws)).map(Some)
+    }
+
     /// `key` of a file symbol: the names in a directory, the symbol of a file, or `()` if there is nothing there.
     pub(crate) fn key_of_path(&mut self, x: &K) -> KResult<K> {
         let path = storage::path_of(self.ws, x)?;
         if path.is_dir() {
             let mut names = fs::read_dir(storage::table_files(&path))?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<KResult<Vec<_>>>()?;
+            names.retain(|name| name != storage::LOCK);
             names.sort();
             return Ok(symbols(names.iter().map(|n| intern(n))));
         }
@@ -354,6 +363,10 @@ impl Engine<'_> {
             if files != path && fs::read_dir(files)?.next().is_none() {
                 fs::remove_dir_all(path)?;
             } else {
+                // (the writers' lock alone does not keep a directory)
+                if fs::read_dir(&path)?.all(|e| e.is_ok_and(|e| e.file_name() == storage::LOCK)) {
+                    let _ = fs::remove_file(path.join(storage::LOCK));
+                }
                 fs::remove_dir(path)?;
             }
         } else {

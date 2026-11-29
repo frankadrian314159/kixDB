@@ -40,7 +40,8 @@ impl Engine<'_> {
     /// set to the list.
     pub(crate) fn enumerate_symbols(&mut self, dir: &K, table: &K, domain: SymId) -> KResult<K> {
         let directory = storage::path_of(self.ws, dir)?;
-        fs::create_dir_all(&directory)?;
+        // (two that add symbols at once would each leave out the other's)
+        let _lock = storage::lock_dir(&directory, storage::syncs(self.ws))?;
         let file = directory.join(resolve(domain));
         let mut list: Vec<SymId> = match file.exists().then(|| storage::read_flat_k(&file)).transpose()? {
             Some(K::Vector(held)) => match held.plain() {

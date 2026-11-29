@@ -19,6 +19,7 @@ pub mod index;
 pub mod inspect;
 pub mod ipc;
 pub mod lexer;
+pub mod limits;
 pub mod mmap;
 pub mod parser;
 pub mod persist;

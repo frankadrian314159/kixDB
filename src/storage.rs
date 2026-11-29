@@ -11,6 +11,7 @@ use crate::ipc::{decode_k_payload, encode_k_stored};
 use crate::mmap::{create_dir_synced, replacements, sync_dir, sync_name, write_file_replacing, write_synced, Mmap};
 use crate::sym::{intern, resolve, SymId};
 use crate::types::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -189,6 +190,8 @@ pub fn append_value(path: &Path, x: &K, sync: bool) -> KResult<()> {
     if let (Some(items), Some(LOG_MAGIC)) = (&items, magic(path)) {
         return Ok(fs::OpenOptions::new().append(true).open(path)?.write_all(&log_records(items))?);
     }
+    // (anything else is read and written again; a log is only added to, which needs no lock)
+    let _lock = lock_for(path, false, sync)?;
     match (read_flat_k(path)?, items) {
         (K::Vector(ColVec::General(_, held)), Some(items)) => {
             Ok(write_file_replacing(path, &[LOG_MAGIC.to_vec(), log_records(held.iter().chain(&items))].concat(), sync)?)
@@ -488,6 +491,49 @@ pub fn load_file(path: &Path) -> KResult<K> {
 /// The file in a table's directory that says which version of the table is in use.
 const CURRENT: &str = ".current";
 
+/// The file in a directory that its writers lock.
+pub const LOCK: &str = ".lock";
+
+/// A writers' lock of a directory, held until dropped: one holder at a time, in any process, changes its files.
+pub struct DirLock(Option<(PathBuf, fs::File)>);
+
+thread_local!(static LOCKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) });
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if let Some((dir, _)) = &self.0 {
+            LOCKED.with_borrow_mut(|held| held.retain(|d| d != dir));
+        }
+    }
+}
+
+/// Lock `dir`, which is made if it is not there, waiting for another holder. A thread that holds it may lock it again.
+pub fn lock_dir(dir: &Path, sync: bool) -> KResult<DirLock> {
+    create_dir_synced(dir, sync)?;
+    let dir = fs::canonicalize(dir)?;
+    if LOCKED.with_borrow(|held| held.contains(&dir)) {
+        return Ok(DirLock(None));
+    }
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK))?;
+    file.lock()?;
+    LOCKED.with_borrow_mut(|held| held.push(dir.clone()));
+    Ok(DirLock(Some((dir, file))))
+}
+
+/// The lock under which what is at `path` is read and written again: a splayed table's own (also for one of its
+/// columns), and otherwise that of the directory that holds the file.
+pub fn lock_for(path: &Path, splayed: bool, sync: bool) -> KResult<DirLock> {
+    let mut dir = match splayed || is_splayed(path) {
+        true => path.to_path_buf(),
+        false => path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
+    };
+    // (a column's file is in the directory of its table's version)
+    if dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".v")) {
+        dir.pop();
+    }
+    lock_dir(&dir, sync)
+}
+
 /// The number of the version in use of the table at `dir`; `None` if it keeps no versions.
 fn version(dir: &Path) -> Option<u64> {
     // (Windows may refuse to open a file in the moment when another takes its place)
@@ -541,10 +587,7 @@ pub fn table_columns(dir: &Path) -> KResult<Vec<SymId>> {
 /// which other versions are removed. A reader, or a failure part way, finds one version or the other whole. With `sync`
 /// the new files are on the disk before they are named, so that this holds when the machine fails too.
 pub fn write_splayed_table(dir: &Path, flip: &Flip, sync: bool) -> KResult<()> {
-    create_dir_synced(dir, sync)?;
-    // (one writer of a table at a time, in this process and others)
-    let writer = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock"))?;
-    writer.lock()?;
+    let _writer = lock_dir(dir, sync)?;
     // (the time in microseconds, so that a number is not used again, even for a table that is removed and made anew)
     let now = UNIX_EPOCH.elapsed().map_or(0, |t| t.as_micros() as u64);
     let next = version(dir).map_or(now, |n| now.max(n + 1));

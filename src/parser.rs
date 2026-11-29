@@ -4,6 +4,7 @@
 //! **right-to-left** (`2 * 3 + 4` parses as `2 * (3 + 4)`), while unary verbs consume the entire expression to their right
 //! (`sum 1 + til 5` parses as `sum (1 + (til 5))`). Postfix indexing (`x[i;j]`) and adverbs (`+/`, `f'`) bind tightly to
 //! the term on their left.
+use crate::limits::{too_deep, with_stack, MAX_DEPTH};
 use crate::ast::{ColSpec, Expr, QSql, QSqlKind};
 use crate::error::{KError, KResult};
 use crate::lexer::{Lexer, Tok};
@@ -211,6 +212,8 @@ struct Parser<'a> {
     open_verb: bool,
     /// Bitmask (`1 = x`, `2 = y`, `4 = z`) of implicit parameters referenced inside the current lambda scope.
     implicit_xyz: u8,
+    /// The expressions being parsed inside one another.
+    depth: usize,
 }
 
 type Checkpoint<'a> = (Lexer<'a>, [Tok<'a>; 3], bool, bool, u8);
@@ -227,6 +230,7 @@ impl<'a> Parser<'a> {
             in_qsql: false,
             open_verb: false,
             implicit_xyz: 0,
+            depth: 0,
         })
     }
 
@@ -327,6 +331,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> KResult<Expr> {
+        // (text that nests without end would use up the stack here, or when it runs)
+        if self.depth >= MAX_DEPTH {
+            return Err(too_deep("expressions"));
+        }
+        self.depth += 1;
+        let parsed = with_stack(|| self.parse_one_expr());
+        self.depth -= 1;
+        parsed
+    }
+
+    fn parse_one_expr(&mut self) -> KResult<Expr> {
         if self.is_expr_end() {
             return Ok(Expr::Lit(K::Null));
         }
@@ -432,7 +447,7 @@ impl<'a> Parser<'a> {
 
         // Adverb-modified infix verb/lambda (`10 +/: 1 2 3`, `0 +/ 1 2 3`, `a {x+y}' b`)
         if !self.is_expr_end()
-            && (matches!(self.peek(), Tok::LBrace(_))
+            && (matches!(self.peek(), Tok::LBrace(_)) && self.after_brackets(|t| matches!(t, Tok::Adverb(_)))
                 || (matches!(self.peek(), Tok::Op(_) | Tok::Comma | Tok::Ident(_))
                     && matches!(self.peek_n(1), Tok::Adverb(_))))
         {
@@ -500,7 +515,35 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether what is next (a name or a lambda) and the brackets that follow it have a token that `wanted` accepts
+    /// after them. It is looked for without parsing what is in them: parsing that here and then again, at every level,
+    /// would take twice as long for each level that brackets nest.
+    fn after_brackets(&mut self, wanted: impl Fn(&Tok) -> bool) -> bool {
+        let saved = self.checkpoint();
+        let mut open = 0usize;
+        let found = loop {
+            match self.next() {
+                Ok(Tok::LBrack | Tok::LParen | Tok::LBrace(_) | Tok::CondOpen) if open < MAX_DEPTH => open += 1,
+                Ok(Tok::RBrack | Tok::RParen | Tok::RBrace(_)) if open > 0 => {
+                    open -= 1;
+                    if open == 0 && !matches!(self.peek(), Tok::LBrack) {
+                        break wanted(self.peek());
+                    }
+                }
+                // (a name that the brackets follow, or anything inside them)
+                Ok(t) if open > 0 && !matches!(t, Tok::LBrack | Tok::LParen | Tok::LBrace(_) | Tok::CondOpen | Tok::Eof) => {}
+                Ok(Tok::Ident(_)) => {}
+                _ => break false,
+            }
+        };
+        self.restore(saved);
+        found
+    }
+
     fn try_parse_indexed_assign(&mut self) -> KResult<Option<(Vec<Option<Expr>>, Option<SymId>)>> {
+        if !self.after_brackets(|t| matches!(t, Tok::Colon | Tok::DoubleColon | Tok::OpColon(_))) {
+            return Ok(None);
+        }
         let saved = self.checkpoint();
         self.next()?; // consume ident
         let saved_comma = std::mem::replace(&mut self.stop_on_comma, false);

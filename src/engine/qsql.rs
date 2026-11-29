@@ -990,6 +990,7 @@ impl<'a> Engine<'a> {
         if self.names_the_roots(name) {
             return self.in_root(|engine| engine.add_rows(name, rows, upsert));
         }
+        let _lock = self.lock_file(name)?;
         let current = match self.get_var(name) {
             // a table that is not there yet is made of the rows
             Err(e) if e.signal != "stop" && matches!(rows, K::Table(_) | K::KeyedTable(_)) => {

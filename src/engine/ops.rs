@@ -1,4 +1,5 @@
 //! Vectorized unary and binary `q` primitives, casts, aggregations, moving windows, and temporal extractors.
+use crate::limits::fits;
 use crate::bools::Bools;
 use crate::error::{KError, KResult};
 use crate::sym::{intern, resolve, SymId};
@@ -691,6 +692,7 @@ pub fn til_op(n: i64) -> KResult<K> {
     if n < 0 {
         return Err(KError::domain("til requires non-negative integer"));
     }
+    fits(n as usize, 8)?;
     let v: Vec<i64> = (0..n).collect();
     Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(v))))
 }
@@ -1258,6 +1260,7 @@ pub fn where_op(x: &K) -> KResult<K> {
         }
         K::Vector(cv) => {
             let counts = cv.as_i64_vec().ok_or_else(|| KError::ty("where requires boolean or integer vector"))?;
+            fits(counts.iter().fold(0, |sum: usize, &c| sum.saturating_add(c.max(0) as usize)), 8)?;
             let mut idx = Vec::new();
             for (i, c) in counts.into_iter().enumerate() {
                 for _ in 0..c.max(0) {
@@ -3167,6 +3170,7 @@ fn take_or_attr_op(lhs: &K, rhs: &K) -> KResult<K> {
             if dims.len() == 2 && dims[0] >= 0 && dims[1] >= 0 {
                 let r = dims[0] as usize;
                 let c = dims[1] as usize;
+                fits(r.saturating_mul(c).max(r), 32)?;
                 let flat = take_or_attr_op(&K::Long((r * c) as i64), rhs)?;
                 if let K::Vector(fcv) = flat {
                     let mut rows = Vec::with_capacity(r);
@@ -3181,6 +3185,7 @@ fn take_or_attr_op(lhs: &K, rhs: &K) -> KResult<K> {
     }
 
     let n = lhs.as_i64()?;
+    fits(n.unsigned_abs() as usize, 16)?;
     match rhs {
         // (an empty general list is an item to take, as in `3#()`)
         K::Vector(ColVec::General(_, items)) if items.is_empty() => {
@@ -3337,6 +3342,7 @@ pub fn cast_op(lhs: &K, rhs: &K) -> KResult<K> {
     if let Ok(width) = lhs.as_i64() {
         let s = rhs.as_str().unwrap_or_else(|| rhs.cell_text());
         let w = width.unsigned_abs() as usize;
+        fits(w, 2)?;
         let padded = if s.len() >= w {
             if width >= 0 { s[..w].to_string() } else { s[s.len() - w..].to_string() }
         } else if width >= 0 {
@@ -3700,6 +3706,7 @@ fn like_bound(drawn: Vec<i64>, bound: &K) -> KResult<K> {
 /// negative, numbers each drawn once.
 pub fn roll(n: i64, rhs: &K, rng: &mut impl Rng) -> KResult<K> {
     let un = n.unsigned_abs() as usize;
+    fits(un, 16)?;
     if let K::Vector(cv) = rhs {
         if cv.is_empty() {
             return Err(KError::domain("cannot sample from empty vector"));
@@ -3736,6 +3743,7 @@ pub fn roll(n: i64, rhs: &K, rng: &mut impl Rng) -> KResult<K> {
     if (un as i64) > bound {
         return Err(KError::length("deal count exceeds bound"));
     }
+    fits(bound as usize, 8)?;
     let mut pool: Vec<i64> = (0..bound).collect();
     for i in 0..un {
         let j = rng.gen_range(i..pool.len());
@@ -4637,6 +4645,7 @@ fn cross_op(lhs: &K, rhs: &K) -> KResult<K> {
         (K::Table(ta), K::Table(tb)) => {
             let na = ta.nrows();
             let nb = tb.nrows();
+            fits(na.saturating_mul(nb), 32)?;
             let mut ia = Vec::with_capacity(na * nb);
             let mut ib = Vec::with_capacity(na * nb);
             for r1 in 0..na {
@@ -4665,6 +4674,7 @@ fn cross_op(lhs: &K, rhs: &K) -> KResult<K> {
             let (K::Vector(va), K::Vector(vb)) = (&a, &b) else {
                 return Err(KError::ty("cross expects lists or tables"));
             };
+            fits(va.len().saturating_mul(vb.len()), 64)?;
             let mut out = Vec::with_capacity(va.len() * vb.len());
             for i in 0..va.len() {
                 for j in 0..vb.len() {

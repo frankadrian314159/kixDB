@@ -1021,7 +1021,7 @@ impl Listener {
                 let srv = server.clone();
                 let cfg_c = cfg.clone();
                 let stop_c = stop_bg.clone();
-                std::thread::spawn(move || {
+                crate::limits::spawn(move || {
                     let _ = handle_client(srv, stream, cfg_c, stop_c);
                 });
             }

@@ -83,7 +83,7 @@ impl Connection {
         outbox.when_dropped(move |outbox| {
             if let Some(shared) = server.upgrade() {
                 let (server, outbox) = (Server { shared }, outbox.clone());
-                std::thread::spawn(move || server.connect_internal().forget(handle, &outbox, true));
+                crate::limits::spawn(move || server.connect_internal().forget(handle, &outbox, true));
             }
         });
         self.session.client = Some((handle, address));
@@ -175,7 +175,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let (stopping, mut conn) = (stop.clone(), self.connect_internal());
         let host = self.read_workspace(|ws| ws.host.clone());
-        let thread = std::thread::spawn(move || {
+        let thread = crate::limits::spawn(move || {
             // the interval that was set and when it next ends
             let mut next: Option<(u64, Instant)> = None;
             // the handle whose message was run last

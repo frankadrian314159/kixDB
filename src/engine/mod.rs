@@ -342,6 +342,8 @@ pub struct Engine<'a> {
     backtrace: Vec<K>,
     /// The views being computed.
     viewing: Vec<SymId>,
+    /// The expressions being evaluated inside one another.
+    levels: u32,
     /// What the statements have printed.
     pub messages: Vec<Event>,
     /// Suppress WAL/replication recording while replaying a log or installing a snapshot.
@@ -372,6 +374,7 @@ impl<'a> Engine<'a> {
             backtrace: Vec::new(),
             watching: false,
             viewing: Vec::new(),
+            levels: 0,
             messages: Vec::new(),
             replaying: false,
         }
@@ -427,7 +430,8 @@ impl<'a> Engine<'a> {
             return Ok(K::Vector(ColVec::General(Attr::None, Arc::new(lines))));
         }
         let stmts = parse_script(src)?;
-        self.eval_stmts(&stmts)
+        // (text may run itself, as `x:"value x"; value x` does)
+        crate::limits::nested(|| self.eval_stmts(&stmts))
     }
 
     pub fn run_stmts(&mut self, stmts: &[Expr]) -> Vec<Event> {
@@ -967,6 +971,18 @@ impl<'a> Engine<'a> {
     }
 
     fn eval_step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+        // (an expression may nest more deeply than the stack of the thread has room for, which is seen to every so many
+        // levels, as looking costs time)
+        self.levels += 1;
+        let result = match self.levels % 32 {
+            0 => crate::limits::with_stack(|| self.step(expr)),
+            _ => self.step(expr),
+        };
+        self.levels -= 1;
+        result
+    }
+
+    fn step(&mut self, expr: &Expr) -> Result<K, StepErr> {
         if self.session.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(KError::new("stop", "the request was cancelled").into());
         }
@@ -1507,6 +1523,7 @@ impl<'a> Engine<'a> {
         let (lhs, rhs) = ops::binary_given(op, lhs, rhs);
         let (lhs, rhs) = (&*lhs, &*rhs);
         if let (K::Sym(name), "xasc" | "xdesc" | "xkey" | "xcol" | "xcols") = (rhs, op) {
+            let _lock = self.lock_file(*name)?;
             let table = self.get_var(*name)?;
             let changed = self.eval_binary_dispatch(op, lhs, &table)?;
             self.set_global(*name, changed)?;
@@ -1665,7 +1682,7 @@ impl<'a> Engine<'a> {
             Func::Prim(sym) => self.call_prim(*sym, &vals),
             Func::Lambda(lam) => {
                 self.running.push(lam.clone());
-                let result = self.call_lambda(lam, &vals);
+                let result = crate::limits::nested(|| self.call_lambda(lam, &vals));
                 if result.is_err() && self.backtrace.is_empty() {
                     self.backtrace = self.frames();
                 }
@@ -2260,6 +2277,10 @@ impl<'a> Engine<'a> {
                 }
             }
             let mut inplace_sym = None;
+            let _lock = match &v[0] {
+                K::Sym(s) => self.lock_file(*s)?,
+                _ => None,
+            };
             let base = if let K::Sym(s) = &v[0] {
                 inplace_sym = Some(*s);
                 self.held(*s)?
