@@ -28,7 +28,7 @@ use kixdb::{Attr, ColVec, Connection, Flip, KError, KResult, KeyedTable, Server,
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -124,6 +124,14 @@ pub struct DrainReport {
     /// A checkpoint was written (the next start replays no log).
     pub checkpointed: bool,
     pub waited_ms: u64,
+}
+
+/// The first request refused for its version is told of here: replicas send each other messages and drop what is
+/// answered.
+fn told(refusal: Status) -> Status {
+    static TOLD: Once = Once::new();
+    TOLD.call_once(|| eprintln!("kix: refused a request: {}", refusal.message()));
+    refusal
 }
 
 fn internal(e: impl std::fmt::Display) -> Status {
@@ -573,7 +581,7 @@ impl FlightService for ShardNode {
 
     async fn do_get(&self, request: Request<Ticket>) -> Result<Response<Self::DoGetStream>, Status> {
         let term = term_of(&request);
-        let frag: Fragment = decode(&request.into_inner().ticket)?;
+        let frag: Fragment = decode(wire::unstamped_ticket(&request.get_ref().ticket).map_err(told)?)?;
         let _busy = self.core.admit()?;
         let (schema, batches) = self
             .core
@@ -595,6 +603,7 @@ impl FlightService for ShardNode {
     async fn do_action(&self, request: Request<Action>) -> Result<Response<Self::DoActionStream>, Status> {
         let term = term_of(&request);
         let mut action = request.into_inner();
+        action.r#type = wire::unstamped(&action.r#type).map_err(told)?.to_string();
         let core = &self.core;
         let reply = |body: Vec<u8>| Response::new(stream::iter(vec![Ok(arrow_flight::Result { body: body.into() })]).boxed());
         if action.r#type == ACTION_PIECE {

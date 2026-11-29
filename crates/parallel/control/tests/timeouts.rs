@@ -104,7 +104,7 @@ fn a_shard_stops_sending_to_a_stuck_one_when_its_caller_gives_up() {
     shards.runtime.block_on(async {
         let channel = tonic::transport::Channel::from_shared(format!("http://{}", shards.nodes[0].addr)).unwrap().connect().await.unwrap();
         let mut client = FlightServiceClient::new(channel);
-        let call = client.do_action(Action::new(wire::ACTION_SHUFFLE, body));
+        let call = client.do_action(Action::new(wire::stamped(wire::ACTION_SHUFFLE), body));
         assert!(tokio::time::timeout(Duration::from_secs(2), call).await.is_err(), "the stuck shard answered");
     });
     let busy = || shards.nodes[0].control().metrics().in_flight;

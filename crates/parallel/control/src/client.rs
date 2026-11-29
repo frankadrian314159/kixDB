@@ -87,7 +87,7 @@ fn body<T: serde::Serialize>(v: &T) -> KResult<Vec<u8>> {
 
 /// Work encoded for `ShardClient::run`: made once, however many shards get it (a clone shares the bytes).
 pub fn ticket(work: Work) -> KResult<Ticket> {
-    Ok(Ticket::new(body(&Fragment { work })?))
+    Ok(Ticket::new(wire::stamped_ticket(&body(&Fragment { work })?)))
 }
 
 impl ShardClient {
@@ -226,7 +226,7 @@ impl ShardClient {
             async move {
                 let (mut client, mut answer) = (client(ch, term), vec![]);
                 for (kind, body) in parts {
-                    let mut results = client.do_action(Action::new(kind, body)).await.map_err(status_of)?;
+                    let mut results = client.do_action(Action::new(wire::stamped(&kind), body)).await.map_err(status_of)?;
                     answer = results.try_next().await.map_err(status_of)?.map(|b| b.to_vec()).unwrap_or_default();
                     // read the stream to its end: dropping it half read resets it, and a server that sees many resets
                     // closes the connection

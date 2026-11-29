@@ -2,6 +2,10 @@
 //!
 //! A query is a `DoGet` whose ticket is a [`Fragment`]; its result streams back as Arrow batches. Everything else is an
 //! action.
+//!
+//! The messages change with the code and do not say what wrote them, so a node takes requests only from its own build
+//! ([`BUILD`]): a ticket and an action's name are sent stamped with it. An earlier version, which does not check, knows
+//! neither form, and so does nothing with them.
 use kixdb::ast::{Expr, QSqlKind};
 use kixdb::ipc::{decode_k_payload, encode_k_stored};
 use kixdb::{KError, K};
@@ -21,6 +25,52 @@ pub const ACTION_TXN: &str = "txn";
 pub const ACTION_FENCE: &str = "fence";
 /// A statement that a control node passes to the master of its group.
 pub const ACTION_FORWARD: &str = "forward";
+
+/// The version of kixdb that this node is: a fingerprint of the sources it was built from.
+pub const BUILD: &str = env!("KIX_BUILD");
+
+/// The first byte of a stamped ticket. An earlier version takes it, with the next, for a kind of work that it has not.
+const TICKET_MARK: u8 = 0xff;
+
+/// The name that the action `kind` is sent by.
+pub fn stamped(kind: &str) -> String {
+    format!("{BUILD}/{kind}")
+}
+
+/// The ticket that is sent for the work that `body` encodes.
+pub fn stamped_ticket(body: &[u8]) -> Vec<u8> {
+    [&[TICKET_MARK], BUILD.as_bytes(), body].concat()
+}
+
+/// The action sent by the name `name`, if a node of this build sent it.
+pub fn unstamped(name: &str) -> Result<&str, Status> {
+    let kind = name.strip_prefix(BUILD).and_then(|n| n.strip_prefix('/'));
+    kind.ok_or_else(|| refusal(name.split_once('/').map(|n| n.0)))
+}
+
+/// What a ticket asks for, encoded, if a node of this build sent it.
+pub fn unstamped_ticket(ticket: &[u8]) -> Result<&[u8], Status> {
+    let body = ticket.strip_prefix(&[TICKET_MARK]).and_then(|t| t.strip_prefix(BUILD.as_bytes()));
+    body.ok_or_else(|| refusal(ticket.strip_prefix(&[TICKET_MARK]).and_then(|t| std::str::from_utf8(t.get(..BUILD.len())?).ok())))
+}
+
+/// The answer to a request from another build (`None`: from a version that does not say).
+fn refusal(theirs: Option<&str>) -> Status {
+    let theirs = theirs.unwrap_or("an earlier version");
+    Status::failed_precondition(format!("the nodes are different versions of kixdb (the caller: {theirs}; this node: {BUILD}): {SAME_BUILD}"))
+}
+
+const SAME_BUILD: &str = "run every node of a cluster from the same build";
+
+/// Whether a status is that of an earlier version asked something by this one.
+fn from_earlier(s: &Status) -> bool {
+    match s.code() {
+        Code::Unimplemented => s.message().starts_with(&format!("unknown action {}", stamped(""))),
+        // (only a node that reads no stamp finds a ticket or the body of an action wrong)
+        Code::InvalidArgument => s.message().starts_with("bad request"),
+        _ => false,
+    }
+}
 
 /// A control node of a group asks the master to let it read, or ends that.
 pub const ACTION_PERMIT: &str = "permit";
@@ -261,6 +311,7 @@ pub fn status_of(e: &KError) -> Status {
 pub fn error_of(s: &Status) -> KError {
     match s.message().strip_prefix(ERROR_PREFIX).and_then(|m| m.split_once('\u{1f}')) {
         Some((signal, detail)) => KError::new(signal, detail),
+        None if from_earlier(s) => KError::new("cluster", format!("an earlier version of kixdb: {SAME_BUILD} ({})", s.message())),
         None => KError::new("cluster", s.message()),
     }
 }
@@ -274,6 +325,32 @@ mod tests {
         let e = KError::new("length", "vectors differ");
         assert_eq!(error_of(&status_of(&e)), e);
         assert_eq!(error_of(&Status::unavailable("connection refused")).signal, "cluster");
+    }
+
+    #[test]
+    fn requests_are_stamped_with_the_build_and_others_refused() {
+        assert_eq!((BUILD.len(), unstamped(&stamped(ACTION_LOAD)).unwrap()), (16, ACTION_LOAD));
+        let body = postcard::to_allocvec(&Fragment { work: Work::Q("1".into()) }).unwrap();
+        let ticket = stamped_ticket(&body);
+        assert_eq!(unstamped_ticket(&ticket).unwrap(), body);
+        // an earlier version reads a ticket as the work itself
+        assert!(postcard::from_bytes::<Fragment>(&ticket).is_err());
+        let other = "0123456789abcdef";
+        let refused = [
+            (unstamped(ACTION_LOAD).unwrap_err(), "an earlier version"),
+            (unstamped(&format!("{other}/load")).unwrap_err(), other),
+            (unstamped_ticket(&body).unwrap_err(), "an earlier version"),
+            (unstamped_ticket(&[&[TICKET_MARK], other.as_bytes(), &body].concat()).unwrap_err(), other),
+        ];
+        for (status, theirs) in refused {
+            let e = error_of(&status);
+            assert!(e.signal == "cluster" && e.detail.contains(&format!("the caller: {theirs}; this node: {BUILD}")), "{e}");
+        }
+        // what an earlier version answers to this one
+        for status in [Status::unimplemented(format!("unknown action {}", stamped("status"))), Status::invalid_argument("bad request: x")] {
+            assert!(error_of(&status).detail.starts_with("an earlier version of kixdb: run every node"), "{status}");
+        }
+        assert_eq!(error_of(&Status::unimplemented("unknown action permit")).detail, "unknown action permit");
     }
 
     #[test]
