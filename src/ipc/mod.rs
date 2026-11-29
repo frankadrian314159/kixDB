@@ -285,6 +285,12 @@ pub fn decode_k_payload(data: &[u8], start: usize) -> KResult<(K, usize)> {
     decode_k_endian(data, start, true)
 }
 
+/// A value as `encode_k_stored` writes it, a list of which is read to `rows` items, if given, whatever number it says it
+/// has: a column file that rows have been added to the end of.
+pub fn decode_k_column(data: &[u8], rows: Option<usize>) -> KResult<(K, usize)> {
+    decode_k_counted(data, 0, true, rows)
+}
+
 fn read_pod_vec<T: Copy>(
     data: &[u8],
     p: &mut usize,
@@ -315,7 +321,11 @@ fn read_pod_vec<T: Copy>(
     Ok(xs)
 }
 
-fn decode_k_endian(data: &[u8], mut p: usize, le: bool) -> KResult<(K, usize)> {
+fn decode_k_endian(data: &[u8], p: usize, le: bool) -> KResult<(K, usize)> {
+    decode_k_counted(data, p, le, None)
+}
+
+fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) -> KResult<(K, usize)> {
     if p >= data.len() {
         return Err(KError::ipc("truncated IPC payload"));
     }
@@ -406,7 +416,10 @@ fn decode_k_endian(data: &[u8], mut p: usize, le: bool) -> KResult<(K, usize)> {
 
         0..=19 => {
             let attr = Attr::from_ipc_byte(*data.get(p).ok_or_else(|| KError::ipc("truncated vec attr"))?);
-            let n = read_u32(data, p + 1)? as usize;
+            let n = match rows {
+                Some(rows) => rows,
+                None => read_u32(data, p + 1)? as usize,
+            };
             p += 5;
             let cv = match tag_byte {
                 0 => {
@@ -498,7 +511,7 @@ fn decode_k_endian(data: &[u8], mut p: usize, le: bool) -> KResult<(K, usize)> {
             };
             let (domain, next) = read_nul_str(data, p + 1)?;
             let tag = Tag { domain: intern(&domain), source };
-            match (tag_byte, decode_k_endian(data, next, le)?) {
+            match (tag_byte, decode_k_counted(data, next, le, rows)?) {
                 (20, (K::Vector(values), next)) => Ok((K::Vector(ColVec::Enum(tag, Box::new(values))), next)),
                 (-20, (value, next)) => Ok((K::Enum(tag, Box::new(value)), next)),
                 _ => Err(KError::ipc("bad enumeration")),
