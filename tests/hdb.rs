@@ -277,3 +277,35 @@ fn other_processes_see_whole_versions_also_when_a_writer_is_killed() {
     assert!(process("w 1000").wait().unwrap().success());
     one_version(&dir.path().join("db/2026.01.01/t"));
 }
+
+#[test]
+fn processes_that_change_the_same_files_lose_nothing() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db").display().to_string().replace('\\', "/");
+    let mut c = Server::new().connect();
+    c.eval(&format!("`:{db}/t/ set ([] x: 0#0); `:{db}/dot set 0#0; `:{db}/handle set 0#0; `:{db}/amended set 0 0")).unwrap();
+    // two writers that each add 100 times to a table, to two lists, to a count and to the symbols
+    let writers: Vec<_> = (0..2)
+        .map(|w| {
+            let script = format!(
+                "t: `$\":{db}/t/\"; d: `$\":{db}/dot\"; h: hopen `$\":{db}/handle\"; a: `$\":{db}/amended\"; root: `$\":{db}\"\n\
+                 {{t upsert ([] x: enlist x); .[d; (); ,; enlist x]; h enlist x}} each til 100;\n\
+                 {{@[a; {w}; +; 1]}} each til 100;\n\
+                 {{.Q.en[root] ([] s: enlist `$\"w{w}_\", string x)}} each til 100;\n"
+            );
+            let mut shell = Command::new(env!("CARGO_BIN_EXE_kix")).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+            shell.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            shell
+        })
+        .collect();
+    for mut writer in writers {
+        assert!(writer.wait().unwrap().success());
+    }
+    let counts = format!("(count get `$\":{db}/t/\"; count get `$\":{db}/dot\"; count get `$\":{db}/handle\"; get `$\":{db}/amended\"; count get `$\":{db}/sym\")");
+    check(&mut c, &[(&counts, "(200;200;200;100 100;200)")]);
+    // the lock is not listed, and does not keep a directory from being removed
+    check(&mut c, &[(&format!("key `$\":{db}\""), "`amended`dot`handle`sym`t")]);
+    check(&mut c, &[(&format!("d: `$\":{db}/new\"; p: ` sv d, `f; p set 1 2; .[p; (); ,; 3]; hdel p; hdel d; key d"), "()")]);
+}

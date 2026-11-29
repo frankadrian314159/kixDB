@@ -87,6 +87,19 @@ Unlike kdb+, which holds positions in the domain:
   of the root, and `` delete a,b from `.ns `` removes names from a namespace
 * `0 x` evaluates `x` here, as a message through a handle is evaluated
 
+## Limits
+
+What would otherwise end the process signals an error that can be trapped:
+
+* `'stack`: more than 2,000 calls inside one another (a function that calls itself without end, say, or text that
+  evaluates itself), or source text nested more than 2,000 deep.
+* `'wsfull`: a list for which there is no memory, where its length is given by a number: `til`, `#`, `?` (roll and
+  deal), `$` (padding), `where` and `cross`.
+
+Memory that runs out in other ways, as a list that grows in a loop does, still ends the process, and so does a value
+nested very deeply: `kix`, `kix-serve` and a cluster's control node handle hundreds of thousands of levels (fewer in
+debug builds), and a thread of a program that embeds the engine as many as its stack holds.
+
 ## Verbs
 
 | Group | Verbs |

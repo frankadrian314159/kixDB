@@ -81,7 +81,7 @@ beside the one in use, then replaces `.current` by one that names it, and remove
 * A query, in this process or another, gets a table's columns in a partition all from one version, without waiting for
   writers. A process that reads a database that another writes needs no `\l` to see new versions of the partitions it
   has mounted, also under `.Q.MAP`; it does need one to see new partitions, tables or columns.
-* One process writes a table at a time. Two that each read, change and write the same table can still lose one's change.
+* One process [changes a table at a time](#changes-by-several-processes).
 * Each table in each partition changes by itself: a query may find one partition written and the next not yet.
 * A rewrite needs room on the disk for both versions. Windows may keep an old version that a reader has mapped; a later
   write removes it.
@@ -94,6 +94,21 @@ then of the directory.
 Tables written by earlier versions of kixdb, with their files in the table's directory, are read as they are and become
 versioned when they are next written whole. **Earlier versions do not find versioned tables**, and other programs that
 open column files must follow `.current`.
+
+#### Changes by several processes
+
+A statement that changes what a file holds by reading it and writing it again holds a lock on its directory from the
+read to the write, so that two processes (or two statements) that change the same file both make their changes:
+`upsert` and `insert` to a table by its file name, amend (`` @[`:f; i; f; y] ``, `.[...]`), the sorts and column
+verbs on a name (`` `x xasc `:db/t ``), appending by handle, and `.Q.en` and `.Q.ens`, which add to the domain's file.
+
+* The lock is a file, `.lock`, in the directory: a splayed table's own for that table, and otherwise the directory that
+  holds the file. `key` does not list it, and `hdel` of a directory with nothing else in it removes it.
+* q that reads, changes and writes in **separate statements** (`` t: get `:db/t; ... `:db/t/ set t ``) is not covered: a
+  change that another makes in between is lost.
+* An amend runs its function while it holds the lock. A function that changes a file in another directory, run by two
+  processes that each hold what the other wants, makes both wait for ever.
+* Other programs that change the files are not held off unless they take the same lock.
 
 #### What a failure leaves
 

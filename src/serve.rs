@@ -38,6 +38,10 @@ fn read_pem(path: &str) -> Vec<u8> {
 }
 
 fn main() {
+    kixdb::limits::run_main(serve)
+}
+
+fn serve() {
     kixdb::engine::par::one_thread_a_core();
     let mut dir: Option<String> = None;
     let mut port: u16 = 5000;
