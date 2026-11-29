@@ -28,7 +28,7 @@ fn inserts_number_their_rows_as_one_engine_does() {
     let mut p = Pair::new(3);
     for statement in [
         ".kix.dist[`u; `sharded; `k]", "u: ([k: 1 2] v: 3 4)",
-        // one key twice among the rows makes one row
+        // an insert with one key twice among its rows is refused
         "`u insert (5 5; 6 7)", "`u insert (8; 9)", "`u upsert (1 20; 0 0)", "`u insert (21; 0)",
         "t: ([] k: til 10; v: til 10)", "update v: 0 from `t where k > 3", "`t insert (10; 1)",
         "delete from `t where k < 3", "`t insert (11; 1)", "`t upsert (12 13; 1 1)", "`t insert (14; 1)",

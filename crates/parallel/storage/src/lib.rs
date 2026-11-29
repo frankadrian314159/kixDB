@@ -19,8 +19,8 @@ use kix_shared_ces::route::{shard_for_keys, shard_of};
 use kix_shared_ces::NodeTls;
 use kix_shared_ces::wire::{self, moving_var, ord_var, Fragment, LoadMode, LoadReq, MemberReq, MoveReq, MutateReq, ShardStatus, ShuffleReq, TxnReq, Work};
 use kixdb::delta::{self, ColChange};
-use kixdb::engine::joins::{match_keys, union_join};
-use kixdb::engine::writes::row_changes;
+use kixdb::engine::joins::union_join;
+use kixdb::engine::writes::{check_new_keys, row_changes};
 use kixdb::engine::Write;
 use kixdb::ipc::encode_k_payload;
 use kixdb::sym::{intern, SymId};
@@ -211,9 +211,7 @@ fn load_changes(conn: &mut Connection, staged: &Changes, req: &LoadReq) -> KResu
     };
     let key_columns = |kt: &KeyedTable| incoming.vals[..kt.keys.ncols()].iter().collect::<Vec<_>>();
     if let Some(kt) = keyed.filter(|_| req.mode == LoadMode::Insert) {
-        if match_keys(kt, &key_columns(kt), incoming.nrows()).iter().any(Option::is_some) {
-            return Err(KError::new("insert", "duplicate key in keyed table insert"));
-        }
+        check_new_keys(kt, &key_columns(kt), incoming.nrows())?;
     }
     // the table is changed where it can be, and otherwise rebuilt; `added`: the incoming rows that become new rows
     let (write, added) = match row_changes(&current, &incoming, false)? {

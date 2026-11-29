@@ -6,6 +6,7 @@ use crate::engine::joins::match_keys;
 use crate::engine::ops::group_ids;
 use crate::error::{KError, KResult};
 use crate::types::*;
+use std::collections::HashSet;
 
 /// The changes that add rows to a table, and the incoming rows that become its new rows, in order.
 pub struct RowChanges {
@@ -33,6 +34,15 @@ fn fitted(target: &ColVec, column: &ColVec) -> KResult<Option<ColVec>> {
     let mut fitted = if same { column.clone() } else { target.take(0).append_strict(column)? };
     fitted.set_attr_unchecked(attr);
     Ok((fitted.type_num() == target.type_num() && fitted.len() == column.len()).then_some(fitted))
+}
+
+/// `'insert` unless each of the `n` rows with these `keys` has a key of its own, which `table` does not hold.
+pub fn check_new_keys(table: &KeyedTable, keys: &[&ColVec], n: usize) -> KResult<()> {
+    let own = || group_ids(&keys.iter().map(|&k| k.clone()).collect::<Vec<_>>(), n);
+    match match_keys(table, keys, n).iter().any(Option::is_some) || own().into_iter().collect::<HashSet<_>>().len() < n {
+        true => Err(KError::new("insert", "duplicate key in keyed table insert")),
+        false => Ok(()),
+    }
 }
 
 /// How the `rows` (the table's columns, keys first) change `table`. A keyed table takes them as `upsert` does, setting
@@ -66,14 +76,17 @@ pub fn row_changes(table: &K, rows: &Flip, insert: bool) -> KResult<Option<RowCh
     };
     // for each column, the incoming row that gives each new row its value
     let mut new: Vec<Vec<usize>> = vec![vec![]; columns.len()];
-    let found = match_keys(table, &incoming[..keys].iter().collect::<Vec<_>>(), n);
+    let given_keys = incoming[..keys].iter().collect::<Vec<_>>();
+    if insert {
+        check_new_keys(table, &given_keys, n)?;
+    }
+    let found = match_keys(table, &given_keys, n);
     // incoming rows with one key make one new row
     let same = group_ids(&incoming[..keys], n);
     let mut made: Vec<Option<usize>> = vec![None; n];
     for (r, at) in found.into_iter().enumerate() {
         let given = (keys..columns.len()).filter(|&c| !incoming[c].get_atom(r).is_null());
         match (at, made[same[r]]) {
-            (Some(_), _) if insert => return Err(KError::new("insert", "duplicate key in keyed table insert")),
             (Some(at), _) => given.for_each(|c| set[c].push((at as u64, r))),
             (None, Some(row)) => given.for_each(|c| new[c][row] = r),
             (None, None) => {

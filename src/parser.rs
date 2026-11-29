@@ -366,8 +366,8 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Return(Box::new(self.parse_expr()?)));
         }
 
-        // Prefix signal `'err`
-        if matches!(self.peek(), Tok::Quote) {
+        // Prefix signal `'err` (`'[f;g]` composes)
+        if matches!(self.peek(), Tok::Quote) && !matches!(self.peek_n(1), Tok::LBrack) {
             self.next()?;
             let arg = self.parse_expr()?;
             return Ok(Expr::Signal(Box::new(arg)));
@@ -643,6 +643,10 @@ impl<'a> Parser<'a> {
             Tok::Comma if !self.stop_on_comma => {
                 self.next()?;
                 Ok(Expr::Lit(K::Func(Func::Prim(intern(",")))))
+            }
+            Tok::Quote if matches!(self.peek_n(1), Tok::LBrack) => {
+                self.next()?;
+                Ok(Expr::Lit(K::Func(Func::Prim(intern("'")))))
             }
             Tok::LBrace(brace_start) => self.parse_lambda(brace_start),
             Tok::LParen => self.parse_paren_or_table(),
@@ -1052,7 +1056,8 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Infer a default column name from a `qSQL` expression (`price` -> `price`, `sum price` -> `price`, `5 xbar time.minute` -> `minute`).
+/// Infer a default column name from a `qSQL` expression (`price` -> `price`, `sum price` -> `price`, `5 xbar time.minute` ->
+/// `minute`, `` `g#sym `` -> `sym`).
 pub fn infer_col_name(expr: &Expr) -> Option<SymId> {
     if matches!(expr, Expr::Var(s) if resolve(*s) == "i") {
         return Some(intern("x"));
@@ -1061,6 +1066,8 @@ pub fn infer_col_name(expr: &Expr) -> Option<SymId> {
         Expr::Var(s) => Some(*s),
         Expr::Field(_, f) => Some(*f),
         Expr::Unary { arg, .. } => infer_col_name(arg),
+        // an attribute is given to a column, which keeps its name
+        Expr::Binary { op, lhs, rhs } if resolve(*op) == "#" && matches!(&**lhs, Expr::Lit(K::Sym(a)) if matches!(resolve(*a), "" | "s" | "u" | "p" | "g")) => infer_col_name(rhs),
         Expr::Binary { op, lhs, rhs } => {
             let word = resolve(*op).starts_with(|c: char| c.is_ascii_alphabetic());
             infer_col_name(if word { rhs } else { lhs })

@@ -244,6 +244,14 @@ fn inserts_and_upserts_change_the_rows_they_touch() {
     // a refused insert changes nothing
     assert_eq!(c.eval("`k insert ([] a: 5 1; v: 50 0; s: `m`n)").unwrap_err().signal, "insert");
     assert_eq!(c.eval("count k").unwrap().to_string(), "4");
+    // as is one whose rows have a key twice, also where the table has to be rebuilt for them
+    c.eval("x: ([a: 1 2] v: (1; `q))").unwrap();
+    for refused in ["`k insert ([] a: 7 8 7; v: 1 2 3; s: `m`n`o)", "`x insert ([] a: 3 3; v: (2; \"c\"))"] {
+        assert_eq!(c.eval(refused).unwrap_err().signal, "insert", "{refused}");
+    }
+    assert_eq!(c.eval("(count k; count x)").unwrap(), c.eval("4 2").unwrap());
+    assert_eq!(c.eval("`k insert ([] a: 7 8; v: 1 2; s: `m`n)").unwrap().to_string(), "4 5");
+    c.eval("delete from `k where a > 4").unwrap();
     // two key columns, and a new value for a value (not a name) leaves the table it came from alone
     c.eval("m: ([a: 1 1 2; b: `x`y`x] v: 1 2 3)").unwrap();
     c.eval("n: m upsert ([] a: 1 2; b: `y`y; v: 20 40)").unwrap();
@@ -254,6 +262,17 @@ fn inserts_and_upserts_change_the_rows_they_touch() {
     // a function's own table is not the global one
     c.eval("f: {[t] t upsert enlist 9.0}; g: f[t]").unwrap();
     assert_eq!(c.eval("(count t; count g)").unwrap(), c.eval("3 4").unwrap());
+}
+
+#[test]
+fn a_column_given_an_attribute_keeps_its_name() {
+    let mut c = Server::new().connect();
+    c.eval("t: ([] sym: `a`b; n: 1 2)").unwrap();
+    assert_eq!(c.eval("cols select `s#n, `u#sym, `#sym from t").unwrap().to_string(), "`n`sym`sym1");
+    c.eval("update `g#sym from `t").unwrap();
+    assert_eq!(c.eval("(cols t; attr t`sym)").unwrap().to_string(), "(`sym`n;`g)");
+    // other uses of `#` give no name
+    assert_eq!(c.eval("cols select 2#n from t").unwrap().to_string(), ",`x");
 }
 
 #[test]
