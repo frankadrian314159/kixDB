@@ -241,3 +241,70 @@ fn large_vectors_split_across_threads_give_the_same_answers_in_the_same_order() 
         assert_eq!(got, c.eval(&expected).unwrap(), "{code}: {got}");
     }
 }
+
+/// Times of day, points in time and spans, with nulls and infinities.
+const TIMES: [&str; 8] = [
+    "2026.01.01D12 0Np 2000.01.01D 0Wp 1999.01.01D",
+    "0D01 0Nn -0D00:00:01 0Wn 2D",
+    "2026.01 0N 1999.12 0W 2000.01m",
+    "12:00 0N 00:01 0W 23:59u",
+    "12:00:00 0N 00:00:01 0W 23:59:59v",
+    "12:00:00.000 0Nt 00:00:00.001 0Wt 23:59:59.999",
+    "1 0N -7 0W 3",
+    "5 0N 0 2 -3i",
+];
+
+#[test]
+fn division_time_arithmetic_choosing_filling_and_casts_match_the_atom_by_atom_results() {
+    let mut c = Server::new().connect();
+    let all = || NUMBERS.iter().chain(&TIMES);
+    // (also on lists long enough to be worked through on several threads)
+    let pairs = all().flat_map(|a| all().map(move |b| (a, b, 5))).chain([(&NUMBERS[0], &NUMBERS[3], 100_001), (&TIMES[0], &TIMES[1], 100_001)]);
+    for (a, b, n) in pairs {
+        c.eval(&format!("a: {n}#({a}); b: {n}#reverse {b}; k: {n}#10110b")).unwrap();
+        for op in ["div", "mod", "+", "-", "^"] {
+            for (whole, by_atom) in [(format!("a {op} b"), format!("a {op}' b")), (format!("a {op} b 0"), format!("a {op}\\: b 0")), (format!("(a 0) {op} b"), format!("(a 0) {op}/: b"))] {
+                // (pairs of types that a verb does not take must signal the same either way)
+                if eval(&mut c, &by_atom).starts_with('\'') {
+                    assert_eq!(eval(&mut c, &whole), eval(&mut c, &by_atom), "{a} {op} {b}");
+                } else {
+                    agree(&mut c, &whole, &by_atom);
+                }
+            }
+        }
+        agree(&mut c, "?[k; a; b]", "{$[k x; a x; b x]} each til count k");
+        agree(&mut c, "?[k; a; a 1]", "{$[k x; a x; a 1]} each til count k");
+    }
+    for a in NUMBERS.iter().take(6) {
+        c.eval(&format!("a: {a}")).unwrap();
+        for to in ["boolean", "short", "int", "long", "real", "float"] {
+            agree(&mut c, &format!("`{to}$a"), &format!("{{`{to}$x}} each a"));
+        }
+    }
+}
+
+#[test]
+fn text_is_read_and_lists_are_cut_grouped_and_compared_as_item_by_item() {
+    let mut c = Server::new().connect();
+    c.eval("s: 100001#(\"1\"; \" -7 \"; \"3.5\"; \"\"; \"x\"; \"2026.01.02\"; \"12:34:56.789\"); t: ([] s: s)").unwrap();
+    for to in "BHIJEFSPDMNTUVZ".chars() {
+        agree(&mut c, &format!("\"{to}\"$s"), &format!("{{\"{to}\"$x}} each s"));
+        agree(&mut c, &format!("\"{to}\"$t`s"), &format!("\"{to}\"$s"));
+    }
+    for a in NUMBERS.iter().chain(&TIMES).chain(&OTHERS) {
+        c.eval(&format!("a: {a}; w: (\"ab\"; \"c\"; \"\"; \"de\"; \"f\"); g: ([] a: a; w: w)")).unwrap();
+        for list in ["a", "g`w", "(1; `a; \"bc\"; 2.5; 0N)"] {
+            c.eval(&format!("l: {list}")).unwrap();
+            agree(&mut c, "3#l", "l til 3");
+            agree(&mut c, "-2#l", "l 3 4");
+            agree(&mut c, "2_l", "l 2 3 4");
+            agree(&mut c, "-2_l", "l 0 1 2");
+            agree(&mut c, "1 3 sublist l", "l 1 2 3");
+            agree(&mut c, "0 2 2 cut l", "(l 0 1; 0#l; l 2 3 4)");
+        }
+        agree(&mut c, "3#g", "g til 3");
+        agree(&mut c, "a inter 2#a", "a where a in 2#a");
+        agree(&mut c, "a except 2#a", "a where not {any x~/:y}[; 2#a] each a");
+        agree(&mut c, "`k xasc 0!`k xgroup ([] k: a,a; v: til 10)", "0!select v by k from ([] k: a,a; v: til 10)");
+    }
+}

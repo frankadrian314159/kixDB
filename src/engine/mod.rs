@@ -18,6 +18,7 @@ pub mod rows;
 mod shell;
 pub mod writes;
 pub mod tree;
+mod typed;
 
 use crate::ast::Expr;
 use crate::error::{KError, KResult};
