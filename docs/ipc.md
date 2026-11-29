@@ -2,8 +2,13 @@
 
 `kix-serve`, `kix -p`, `kix-gui` and `kix-cluster` speak the kdb+ binary IPC protocol (version 3): the
 `user:password` handshake, synchronous, asynchronous and response messages, error replies, and message compression.
-Compatibility is by the published format; it has not been tested against kdb+ itself. Enumerations, foreign keys and
-linked columns are sent as their plain values.
+Compatibility is by the published format; it has not been tested against kdb+ itself, but has been tried with KX's Java
+client, kola (Python) and node-q. Enumerations, foreign keys and linked columns are sent as their plain values, and
+functions, built-in verbs included, as lambdas (their source).
+
+* A message is a string of q, a function with its arguments (`(`f; x; y)`), or a symbol, which gives the value of that
+  name. A login that is refused is answered by closing the connection.
+* A message holding a value nested more than 100,000 deep is refused (`'stack`), as `-9!` of such bytes is.
 
 ## Server
 

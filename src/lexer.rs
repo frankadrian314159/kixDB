@@ -505,7 +505,7 @@ fn lex_symbols(src: &str, start: usize) -> (K, usize) {
 }
 
 #[inline]
-fn next_seq_item(src: &str, bytes: &[u8], pos: usize) -> Option<usize> {
+fn next_seq_item(bytes: &[u8], pos: usize) -> Option<usize> {
     let len = bytes.len();
     let mut ws = pos;
     while ws < len && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
@@ -524,7 +524,7 @@ fn next_seq_item(src: &str, bytes: &[u8], pos: usize) -> Option<usize> {
     if ws + 1 < len && matches!(next_b, b'0' | b'1' | b'2') && bytes[ws + 1] == b':' {
         return None;
     }
-    if ws + 2 <= len && (&src[ws..ws + 2] == "0x" || &src[ws..ws + 2] == "0X") {
+    if bytes[ws..].starts_with(b"0x") || bytes[ws..].starts_with(b"0X") {
         return None;
     }
     let mut bj = ws;
@@ -553,7 +553,7 @@ fn lex_numeric_sequence(src: &str, start: usize) -> KResult<(K, usize)> {
     let len = bytes.len();
 
     // Hex byte literal `0x0102ff`
-    if start + 2 <= len && (&src[start..start + 2] == "0x" || &src[start..start + 2] == "0X") {
+    if bytes[start..].starts_with(b"0x") || bytes[start..].starts_with(b"0X") {
         let mut i = start + 2;
         while i < len && bytes[i].is_ascii_hexdigit() {
             i += 1;
@@ -604,7 +604,7 @@ fn lex_numeric_sequence(src: &str, start: usize) -> KResult<(K, usize)> {
     if vec_suffix.is_some() {
         return Ok((apply_type_suffix_atom(first_atom, vec_suffix)?, pos));
     }
-    let Some(mut ws) = next_seq_item(src, bytes, pos) else {
+    let Some(mut ws) = next_seq_item(bytes, pos) else {
         return Ok((first_atom, pos));
     };
 
@@ -662,7 +662,7 @@ fn lex_numeric_sequence(src: &str, start: usize) -> KResult<(K, usize)> {
             vec_suffix = suf;
             break;
         }
-        let Some(next_ws) = next_seq_item(src, bytes, pos) else { break };
+        let Some(next_ws) = next_seq_item(bytes, pos) else { break };
         ws = next_ws;
     }
 
@@ -670,6 +670,12 @@ fn lex_numeric_sequence(src: &str, start: usize) -> KResult<(K, usize)> {
         Acc::Longs(xs) => Ok((K::Vector(ColVec::Long(Attr::None, Arc::new(xs))), pos)),
         Acc::Floats(fs) => Ok((K::Vector(ColVec::Float(Attr::None, Arc::new(fs))), pos)),
         Acc::Atoms(mut atoms) => {
+            // an `m` after the last of several months is for all of them (`2018.05 2018.07 2019.01m`)
+            if matches!(atoms.last(), Some(K::Month(_))) && src[..pos].ends_with('m') {
+                let month = |item: &str| parse_scalar_token(&format!("{}m", item.trim_end_matches('m'))).map(|m| m.0);
+                let months = src[start..pos].split_ascii_whitespace().map(month).collect::<KResult<Vec<_>>>()?;
+                return Ok((K::Vector(ColVec::from_atoms(months)), pos));
+            }
             let kinds: Vec<i16> = atoms.iter().map(|a| a.type_num()).collect();
             if let Some(kind) = time_kind.or_else(|| crate::temporal::finest(&kinds)) {
                 atoms.iter_mut().filter(|a| a.type_num() != -kind).for_each(|a| *a = crate::temporal::convert(a, kind));

@@ -42,6 +42,39 @@ fn ipc_wire_codec_and_live_tcp_listener() {
 }
 
 #[test]
+fn logins_names_and_messages_that_cannot_be_taken() {
+    use std::io::{Read, Write};
+    let srv = Server::new();
+    srv.connect().eval("answer: 42").unwrap();
+    let listener = Listener::bind(srv, ("127.0.0.1", 0), IpcConfig::with_single_user("alice", "s3cr3t")).unwrap();
+    let addr = listener.local_addr();
+    let login = |password: &str| {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.write_all(format!("alice:{password}\x03\x00").as_bytes()).unwrap();
+        let mut answer = [0u8; 1];
+        let read = s.read(&mut answer).unwrap_or(0);
+        (s, read)
+    };
+    // a refused login is answered by closing the connection: other clients take any byte to say that it was accepted
+    assert_eq!(login("wrong").1, 0);
+    assert_eq!(login("s3cr3t").1, 1);
+    // a message that is a name is the value of that name
+    let mut cli = IpcClient::connect_addr(&addr.to_string(), "alice", "s3cr3t").unwrap();
+    assert_eq!(cli.query_k(&kixdb::K::sym("answer")).unwrap().to_string(), "42");
+    assert!(cli.query_k(&kixdb::K::sym("nothing")).is_err());
+    // a header that claims far more than is sent, and a list nested a million deep, leave the server answering
+    let frame = |length: u32, body: &[u8]| [&[1, 1, 0, 0][..], &length.to_le_bytes(), body].concat();
+    login("s3cr3t").0.write_all(&frame(u32::MAX, b"abc")).unwrap();
+    let deep = [[0u8, 0, 1, 0, 0, 0].repeat(1_000_000), vec![101, 0]].concat();
+    let (mut s, _) = login("s3cr3t");
+    s.write_all(&frame(deep.len() as u32 + 8, &deep)).unwrap();
+    let mut reply = [0u8; 15];
+    s.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[8..], b"\x80stack:");
+    assert_eq!(cli.query_str("1 + 1").unwrap().to_string(), "2");
+}
+
+#[test]
 fn cli_binary_runs_queries_and_scripts() {
     let bin = env!("CARGO_BIN_EXE_kix");
     let out = Command::new(bin)

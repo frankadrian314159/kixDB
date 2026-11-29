@@ -393,10 +393,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The value of a message as a connection sends them: code, or a function (or its name) and its arguments.
+    /// The value of a message as a connection sends them: code, a name, or a function (or its name) and its arguments.
     pub fn eval_message(&mut self, msg: &K) -> KResult<K> {
         match msg {
             K::Char(c) => self.eval_str(&(*c as char).to_string()),
+            K::Sym(name) => self.get_var(*name),
             K::Vector(ColVec::Char(_, code)) => self.eval_str(&String::from_utf8_lossy(code)),
             K::Vector(ColVec::General(_, items)) if !items.is_empty() => {
                 let function = match &items[0] {

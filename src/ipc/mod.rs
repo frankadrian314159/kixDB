@@ -288,7 +288,18 @@ pub fn decode_k_payload(data: &[u8], start: usize) -> KResult<(K, usize)> {
 /// A value as `encode_k_stored` writes it, a list of which is read to `rows` items, if given, whatever number it says it
 /// has: a column file that rows have been added to the end of.
 pub fn decode_k_column(data: &[u8], rows: Option<usize>) -> KResult<(K, usize)> {
-    decode_k_counted(data, 0, true, rows)
+    decode_k_counted(data, 0, true, rows, 0)
+}
+
+/// The most levels that a value to be decoded may nest: more would end the process when the value is used or dropped.
+const MAX_NESTING: usize = 100_000;
+
+/// A value inside another, which is `depth` levels down.
+fn decode_inner(data: &[u8], p: usize, le: bool, rows: Option<usize>, depth: usize) -> KResult<(K, usize)> {
+    if depth >= MAX_NESTING {
+        return Err(KError::new("stack", format!("a value nested more than {MAX_NESTING} deep")));
+    }
+    crate::limits::with_stack(|| decode_k_counted(data, p, le, rows, depth + 1))
 }
 
 fn read_pod_vec<T: Copy>(
@@ -322,10 +333,10 @@ fn read_pod_vec<T: Copy>(
 }
 
 fn decode_k_endian(data: &[u8], p: usize, le: bool) -> KResult<(K, usize)> {
-    decode_k_counted(data, p, le, None)
+    decode_k_counted(data, p, le, None, 0)
 }
 
-fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) -> KResult<(K, usize)> {
+fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>, depth: usize) -> KResult<(K, usize)> {
     if p >= data.len() {
         return Err(KError::ipc("truncated IPC payload"));
     }
@@ -425,7 +436,7 @@ fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) ->
                 0 => {
                     let mut xs = Vec::with_capacity(n.min(data.len().saturating_sub(p)));
                     for _ in 0..n {
-                        let (item, next) = decode_k_endian(data, p, le)?;
+                        let (item, next) = decode_inner(data, p, le, None, depth)?;
                         xs.push(item);
                         p = next;
                     }
@@ -511,7 +522,7 @@ fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) ->
             };
             let (domain, next) = read_nul_str(data, p + 1)?;
             let tag = Tag { domain: intern(&domain), source };
-            match (tag_byte, decode_k_counted(data, next, le, rows)?) {
+            match (tag_byte, decode_inner(data, next, le, rows, depth)?) {
                 (20, (K::Vector(values), next)) => Ok((K::Vector(ColVec::Enum(tag, Box::new(values))), next)),
                 (-20, (value, next)) => Ok((K::Enum(tag, Box::new(value)), next)),
                 _ => Err(KError::ipc("bad enumeration")),
@@ -521,7 +532,7 @@ fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) ->
         98 => {
             let _attr = *data.get(p).ok_or_else(|| KError::ipc("truncated table attr"))?;
             p += 1;
-            let (dict_k, next) = decode_k_endian(data, p, le)?;
+            let (dict_k, next) = decode_inner(data, p, le, None, depth)?;
             let K::Dict(d) = dict_k else {
                 return Err(KError::ipc("table payload must contain a column dictionary"));
             };
@@ -542,8 +553,8 @@ fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) ->
         }
 
         99 => {
-            let (kk, p1) = decode_k_endian(data, p, le)?;
-            let (vk, p2) = decode_k_endian(data, p1, le)?;
+            let (kk, p1) = decode_inner(data, p, le, None, depth)?;
+            let (vk, p2) = decode_inner(data, p1, le, None, depth)?;
             if let (K::Table(kt), K::Table(vt)) = (&kk, &vk) {
                 return Ok((K::KeyedTable(Arc::new(KeyedTable::new((**kt).clone(), (**vt).clone())?)), p2));
             }
@@ -552,7 +563,7 @@ fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>) ->
 
         100 => {
             let (ns, p1) = read_nul_str(data, p)?;
-            let (src_k, p2) = decode_k_endian(data, p1, le)?;
+            let (src_k, p2) = decode_inner(data, p1, le, None, depth)?;
             let src = src_k.as_str().unwrap_or_else(|| "{x}".into());
             let parsed = parse_script(&src).ok().and_then(|exprs| match exprs.as_slice() {
                 [e] => func_of(e, &ns),
@@ -617,8 +628,13 @@ fn read_ipc_frame<R: Read + ?Sized>(stream: &mut R) -> KResult<(u8, bool, Vec<u8
     if total_len < 8 {
         return Err(KError::ipc("invalid IPC frame length"));
     }
-    let mut body = vec![0u8; total_len - 8];
-    stream.read_exact(&mut body)?;
+    // (room is made as the bytes arrive, and not for what a header only claims)
+    let length = total_len - 8;
+    let mut body = Vec::with_capacity(length.min(1 << 24));
+    (&mut *stream).take(length as u64).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(KError::ipc("the connection closed part way through a message"));
+    }
     if compressed {
         body = uncompress_kdb(&body, le)?;
     }
@@ -696,6 +712,7 @@ fn uncompress_kdb(comp: &[u8], le: bool) -> KResult<Vec<u8>> {
     if out_len / 2056 > comp.len() {
         return Err(bad());
     }
+    crate::limits::fits(out_len, 1)?;
     let mut dst = vec![0u8; out_len];
     let mut ptrs = [0usize; 256];
     let (mut s, mut d, mut p) = (4usize, 0usize, 0usize);
@@ -1129,9 +1146,8 @@ fn handle_client(
         let g = cfg.read().unwrap_or_else(|e| e.into_inner());
         if let Some(users) = &g.users {
             let ok = users.get(user).is_some_and(|pw| pw == pass);
+            // (a login that is refused is answered by closing the connection: any byte would say that it was accepted)
             if !ok {
-                let _ = stream.write_all(&[0xff]);
-                let _ = stream.flush();
                 return Ok(());
             }
         }
@@ -1143,8 +1159,6 @@ fn handle_client(
     conn.connected_from(address.map_or(0, |a| a as i32), &outbox);
     if !conn.authorized(user, pass) {
         conn.closed(false, &outbox);
-        let _ = stream.write_all(&[0xff]);
-        let _ = stream.flush();
         return Ok(());
     }
 

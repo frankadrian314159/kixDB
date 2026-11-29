@@ -13,8 +13,8 @@ Integer arithmetic and aggregates wrap on overflow.
 * Arithmetic on booleans, bytes, shorts and ints gives ints; `&` and `|` give the wider of their two types. `div` rounds
   down and `mod` takes the divisor's sign. Floats compare as equal within a relative difference of 2^-43.
 * Month, date, datetime and timestamp compare in the finer of two types, as do minute, second, time and timespan. A list
-  such as `12:34 01:02:03` takes the finer type, or the type a letter after its last item names (`u v t n`). A date plus a
-  timespan is a timestamp.
+  such as `12:34 01:02:03` takes the finer type, or the type a letter after its last item names (`u v t n`); an `m`
+  there makes every item a month (`2018.05 2018.07 2019.01m`). A date plus a timespan is a timestamp.
 * A temporal null or infinity cast or converted to another temporal type is that type's null or infinity, and a date too
   far off for a timestamp is an infinite one. Casting a number's infinity keeps the number (`` `int$0Wh `` is `32767i`).
 * `"P"$`, `"Z"$` and `"N"$` read the forms q writes, a date with `-` or without separators (`20191122-11:11`), and for
@@ -96,6 +96,7 @@ What would otherwise end the process signals an error that can be trapped:
 
 * `'stack`: more than 2,000 calls inside one another (a function that calls itself without end, say, or text that
   evaluates itself), or source text nested more than 2,000 deep.
+* `'stack` also: bytes from a client, or given to `-9!`, that hold a value nested more than 100,000 deep.
 * `'wsfull`: a list for which there is no memory, where its length is given by a number: `til`, `#`, `?` (roll and
   deal), `$` (padding), `where` and `cross`.
 

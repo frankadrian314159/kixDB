@@ -25,6 +25,17 @@ fn each_over_scan_and_adverbs_after_operators() {
 }
 
 #[test]
+fn a_list_of_months_needs_one_letter_and_text_that_is_not_utf8_signals() {
+    check(&[
+        ("2018.05 2018.07 2019.01m", "2018.05m 2018.07m 2019.01m"),
+        ("m: 2000.01 0N 1999.12m; (type m; m)", "(13h;2000.01m 0Nm 1999.12m)"),
+        // a number before characters of more than one byte, which the bytes of a string need not make
+        ("value \"1 0\", \"c\"$0xe282ac", "'syntax"),
+        ("value \"0 \", \"c\"$0xe9", "'syntax"),
+    ]);
+}
+
+#[test]
 fn quote_with_brackets_composes_two_functions() {
     check(&[
         ("'[neg; sum] 1 2 3", "-6"),

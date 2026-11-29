@@ -1165,8 +1165,12 @@ impl ClusterSession {
         }
     }
 
-    /// A functional IPC message ``(`f; arg; ...)`` as an expression.
+    /// A functional IPC message ``(`f; arg; ...)``, or a name, as an expression.
     fn message(&mut self, msg: &K) -> KResult<K> {
+        if let K::Sym(name) = msg {
+            self.plan.clear();
+            return self.statement(&Expr::Var(*name));
+        }
         let K::Vector(ColVec::General(_, items)) = msg else { return Err(KError::ty("not a functional message")) };
         let head = match &items[0] {
             K::Sym(s) => Expr::Var(*s),
