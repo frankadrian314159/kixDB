@@ -92,6 +92,7 @@ cargo test --workspace --features gui
 cargo run --release --example tpc                          # TPC-H + TPC-DS (default --sf 0.05)
 cargo run --release -p kix-control --example tpch_cluster  # TPC-H on cluster vs single node (--sf 0.05)
 cargo run --release -p kix-control --example tpcds_cluster # TPC-DS on cluster vs single node (--sf 0.05)
+cargo run --release --bin kix -- examples/loops/run.q      # q that spends its time in loops and calls
 ```
 
 The cluster tests start shard nodes in the test process and compare every answer with a single server, including a few
