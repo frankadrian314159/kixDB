@@ -1,5 +1,29 @@
 # Benchmark results: scale factor 0.3
 
+## Allocator, global reads and global writes
+
+Measured 2026-11-30 on the [loops corpus](benchmarks.md#loops-and-calls): commit `8530baa` and this change, which acts
+on the profile in the next section. The `kix` shell now uses mimalloc, as `kix-serve` does; a read of a global no longer
+compares its name with those of the built-in verbs each time; a write of a global no longer interns `.z.vs` each time,
+and its maps hash with the faster function. Milliseconds on Windows, mains power, **one run each**:
+
+| Case | Before | now | Case | Before | now |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `sumsq` | 688 | 829 | `fold` | 331 | 303 |
+| `collatz` | 834 | 891 | `sieve` | 1437 | 746 |
+| `newton` | 577 | 613 | `isort` | 790 | 614 |
+| `fib` | 243 | 190 | `tally` | 306 | 220 |
+| `gcds` | 571 | 517 | `dictionary` | 295 | 220 |
+| `helpers` | 380 | 374 | `rows` | 174 | 126 |
+| `each` | 266 | 217 | `ticks` | 265 | 164 |
+| `eachboth` | 340 | 290 | | | |
+
+* The three loops at the head of the left columns are no dearer. `sumsq` takes 2,954 instructions an iteration against
+  2,933 (Callgrind, as below), and in longer runs of the changed code with the system's allocator and with mimalloc the
+  three took the same time (`sumsq` 4835 and 4685 ms, `collatz` 4973 and 4861, `newton` 3101 and 3034).
+* Instructions of a call in `fib` went from 3,616 to 3,132 (13% fewer) and in `tally` from 9,750 to 7,975 (18% fewer),
+  on Linux, where the allocator differs from Windows'.
+
 ## Where loops and calls spend their time
 
 Measured 2026-11-30 at commit `8530baa` on the [loops corpus](benchmarks.md#loops-and-calls) (not at a scale factor).

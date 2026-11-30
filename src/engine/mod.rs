@@ -25,7 +25,7 @@ mod windows;
 
 use crate::ast::Expr;
 use crate::error::{KError, KResult};
-use crate::parser::{is_binary_keyword, is_nary_keyword, is_unary_keyword, parse_script};
+use crate::parser::{is_unary_keyword, names_builtin, parse_script};
 use crate::persist::{LogOp, Persist, Replicator};
 use crate::storage::{self, PartitionedTable};
 use crate::sym::{intern, resolve, sym_count, SymId};
@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 // ----- Result & Event types for CLI, GUI, and Cluster -----------------------
@@ -196,13 +196,13 @@ pub struct Workspace {
     pub host: Arc<Host>,
     /// (with the faster hash function: every use of a global looks it up)
     pub vars: Shared<foldhash::HashMap<SymId, K>>,
-    pub views: Shared<HashMap<SymId, ViewDef>>,
+    pub views: Shared<foldhash::HashMap<SymId, ViewDef>>,
     pub dist: Shared<HashMap<SymId, DistMode>>,
-    pub partitioned: Shared<HashMap<SymId, PartitionedTable>>,
+    pub partitioned: Shared<foldhash::HashMap<SymId, PartitionedTable>>,
     /// Global tables loaded directly from splayed directories (for `.Q.qp`).
     pub splayed: Shared<HashSet<SymId>>,
     /// Variables whose value readers of the log may not have (read from files): their next change is logged whole.
-    pub unlogged: HashSet<SymId>,
+    pub unlogged: foldhash::HashSet<SymId>,
     pub data_dir: Option<PathBuf>,
     pub clock: u64,
     pub epoch: u64,
@@ -227,7 +227,7 @@ impl Workspace {
             dist: Shared::default(),
             partitioned: Shared::default(),
             splayed: Shared::default(),
-            unlogged: HashSet::new(),
+            unlogged: Default::default(),
             data_dir: None,
             clock: 0,
             epoch: 0,
@@ -662,7 +662,8 @@ impl<'a> Engine<'a> {
         }
         // `.z.vs` hears of each global set in the root namespace
         let watched = !self.replaying && !self.watching;
-        let watcher = watched.then(|| self.ws.vars.get(&intern(".z.vs")).cloned()).flatten();
+        static WATCHER: LazyLock<SymId> = LazyLock::new(|| intern(".z.vs"));
+        let watcher = watched.then(|| self.ws.vars.get(&*WATCHER).cloned()).flatten();
         let set: Vec<SymId> = match watcher {
             Some(_) => writes.iter().filter(|w| !matches!(w.1, Write::Value(None)) && !resolve(w.0).starts_with('.')).map(|w| w.0).collect(),
             None => vec![],
@@ -790,11 +791,14 @@ impl<'a> Engine<'a> {
         let s = resolve(name);
 
         // 3. Built-in keywords & `.z` / `.Q` / `.kix` namespaces
-        if is_unary_keyword(s) || is_binary_keyword(s) || is_nary_keyword(s) {
+        if names_builtin(name) {
             return Ok(K::Func(Func::Prim(name)));
         }
-        if let Some(sys_val) = self.eval_builtin_ns(s)? {
-            return Ok(sys_val);
+        // (those of q's namespaces all start with a dot)
+        if s.starts_with('.') {
+            if let Some(sys_val) = self.eval_builtin_ns(s)? {
+                return Ok(sys_val);
+            }
         }
         // (a file, named by `insert`, an amend or a query, holds a value as a global does)
         if let Some(file) = s.strip_prefix(':') {

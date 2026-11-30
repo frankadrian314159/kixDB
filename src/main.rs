@@ -535,3 +535,7 @@ impl Shell {
         true
     }
 }
+
+#[cfg(feature = "fast-alloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
