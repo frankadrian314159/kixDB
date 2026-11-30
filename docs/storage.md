@@ -11,8 +11,9 @@
 | `kix.lock` | held while the directory is open; a second process is refused |
 
 A change is logged (and by default forced to disk) before it takes effect. The log is folded into a snapshot after 1,000
-records (`StorageOptions::checkpoint_every`), on `.checkpoint`, and when the server closes. After a crash the snapshot is
-loaded and the log replayed; an incomplete record at the end of the log is discarded.
+records (`StorageOptions::checkpoint_every`), on `.checkpoint`, and when the server closes. The log is emptied only once
+the new snapshot, and its name in the directory, are on disk. After a crash the snapshot is loaded and the log replayed;
+an incomplete record at the end of the log is discarded.
 
 For a vector, table or keyed table that keeps its columns, a log record holds **only what changed**: the rows added to
 the end; the rows set in a column, if at most one in eight was, and otherwise the whole column; or the numbers of the

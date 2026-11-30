@@ -60,7 +60,8 @@ From Rust: `Cluster::connect_with(&config, tls)` or `Cluster::open_with(state_fi
 **Keep the state file.** It is checksummed (`KXC2` + CRC32), locked against concurrent processes (`cluster.state.lock`),
 and records the shards, table schemas, distribution, and the variables, functions and views of the control node. A control
 node started without it does not know about data already on the shards. (A node of a [group](#several-control-nodes)
-keeps its state in `--data` instead.)
+keeps its state in `--data` instead.) A statement that changes what the file holds replaces it, and it is on disk before
+the statement answers.
 
 ## Security
 
@@ -424,9 +425,9 @@ every replica before starting them.
 heartbeats wait, so the leader can change and the statement fail (`'cluster`).
 
 A replica keeps its Raft state in `raft.log`, to which records are added and which is written afresh when it is cut, and
-`raft.snap`, the latest snapshot. It takes over the single `raft.bin` of earlier versions, which cannot read the new
-state or the new log records: **stop all replicas of a shard, upgrade them, and start them again.** Do not run versions
-side by side in one shard.
+`raft.snap`, the latest snapshot. A file written afresh is on disk under its name before the replica goes on. It takes
+over the single `raft.bin` of earlier versions, which cannot read the new state or the new log records: **stop all
+replicas of a shard, upgrade them, and start them again.** Do not run versions side by side in one shard.
 
 To add a replica, first make its certificate and start it, with `--join` and the addresses of the others (`--join`
 without `--peers` is refused: the replica could not answer the leader):

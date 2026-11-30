@@ -3,6 +3,7 @@
 use crate::delta;
 use crate::engine::{DistMode, ViewDef, Workspace};
 use crate::error::{KError, KResult};
+use crate::mmap::sync_name;
 use crate::storage;
 use crate::sym::{resolve, SymId};
 use crate::types::K;
@@ -199,6 +200,7 @@ impl Persist {
             f.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
+        sync_name(&final_path)?;
 
         // Truncate WAL now that snapshot is durable
         self.wal_file.set_len(0)?;
