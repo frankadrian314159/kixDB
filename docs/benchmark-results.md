@@ -1,5 +1,97 @@
 # Benchmark results: scale factor 0.3
 
+## Several operators in one pass
+
+Measured 2026-11-29 on mains power: commit `56a3390` and this change, run back to back, **one run each**, on 6 cores.
+`+ - * %` of large lists of floats, with one operator among the arguments of another, now go through the lists once, a
+piece at a time on all threads, instead of making a list for each operator ([fuse.rs](../src/engine/fuse.rs)). The
+expressions are over 10,000,000 floats unless stated, each 30 times (milliseconds for all 30):
+
+| Expression | Before | now |
+| --- | ---: | ---: |
+| `x*y` (one operator, which goes the old way) | 393 | 392 |
+| `x*y+z` | 900 | 502 |
+| `(x*y)+z-x` | 1294 | 596 |
+| `sum x*(1-y)*1+z` | 1747 | 606 |
+| `x+y+z+x+y+z+x+y+z` | 3527 | 521 |
+| `(a*b)+a-b` of 100,000 items, 3,000 times | 1882 | 318 |
+
+* A list shorter than 100,000 items, or one that is not of floats, goes the old way, operator by operator.
+* TPC-H (0.27 s) and TPC-DS (0.11 s) took as long as before, so their arithmetic is presumably a small part of them.
+* Loops over single numbers took 3% to 5% longer where an expression has several operators (30,000,000 of `a+b+a+b`:
+  4097 to 4311 ms), less than the same binary varied from run to run (about 10%).
+
+## Loops over single numbers
+
+Measured 2026-11-29 **on battery**, which is slower than mains power: commit `92d734f` and this section's change and
+the next one's together, run back to back, **one run each**, on 6 cores. `+ - * %`, comparisons, `&`, `|`, `div` and
+`mod` of two longs or floats, and `neg` and `not`, are now worked out at once ([atoms.rs](../src/engine/atoms.rs))
+instead of going through the checks for every kind of value; global variables are looked up with the faster hash
+function that locals already use. Milliseconds:
+
+| Workload | Before | now |
+| --- | ---: | ---: |
+| `while` loop of 1,000,000 | 891 | 551 |
+| `fib 25` | 357 | 251 |
+| `{1+x*x} each` of 1,000,000 | 847 | 531 |
+
+One construct at a time, a million times each (`do[1000000; ...]`):
+
+| In the loop | Before | now |
+| --- | ---: | ---: |
+| nothing but a constant | 20 | 19 |
+| a local variable | 33 | 34 |
+| a global variable | 74 | 58 |
+| `a+b` of locals | 269 | 116 |
+| `a<b` of locals | 259 | 112 |
+| `a+:1` of a local | 278 | 142 |
+| `neg a` of a global | 207 | 109 |
+| `a:b` of globals | 690 | 570 |
+| a call of `{x}` | 508 | 421 |
+
+Runs on battery vary widely (`a+b+a+b` took 269 and 357 ms in two builds that do not differ there). Calls and writes to
+globals are now the dearest parts of a loop; where their time goes was not broken down, as no profiler is installed.
+
+## Windows, scans, joins and grouping
+
+Measured 2026-11-29 **on battery**, which is slower than mains power: commit `92d734f` and this change, run back to
+back, **one run each**, on 6 cores. Milliseconds, over 10,000,000 items unless stated:
+
+| Workload | Before | now |
+| --- | ---: | ---: |
+| `1000 msum`, 1,000,000 longs | 933 | 12 |
+| `1000 msum`, 1,000,000 floats | 2848 | 13 |
+| `1000 mavg`, 1,000,000 | 1692 | 18 |
+| `5 mavg`, 1,000,000 | 20 | 21 |
+| `1000 mcount`, 1,000,000 | 313 | 13 |
+| `1000 mmin`, 1,000,000 | 24463 | 40 |
+| `20 mmax`, 1,000,000 | 580 | 41 |
+| `1000 mdev`, 1,000,000 | 7370 | 33 |
+| `mins` / `maxs` | 621 / 583 | 36 / 38 |
+| `fills` / `differ` | 453 / 313 | 41 / 21 |
+| `prev` / `next` | 71 / 73 | 22 / 25 |
+| `sums` / `deltas` | 33 / 72 | 30 / 24 |
+| `5 xbar` | 54 | 21 |
+| `bin`, 1,000,000 in 10,000,000 | 1387 | 163 |
+| 100,000 keys looked up in a dictionary of 10,000 | 312 | 6 |
+| 10,000 keys in a sorted (step) dictionary of 10,000 | 572 | 2 |
+| `aj`, 1,000,000 trades, 10,000,000 quotes | 1621 | 297 |
+| the same, quotes by sym and time with `` `p#sym `` | 963 | 123 |
+| the same, 100 trades, ten times | 4250 | 199 |
+| `wj`, 100,000 trades, `sum` and `max` | 815 | 249 |
+| `select by 0D00:05 xbar time` | 132 | 96 |
+| `select by 0D00:00:01 xbar time` | 123 | 77 |
+| `select by sym` (100 groups) | 72 | 74 |
+| `select by` 2,000 groups | 123 | 89 |
+| `select by` 100,000 groups | 153 | 116 |
+
+* Moving windows take the list in blocks as long as the window and join the end of one block to the start of the next
+  ([windows.rs](../src/engine/windows.rs)), a few steps an item for any width.
+* `aj` takes the rows of a `` `p# `` key column from its index. In a later run on one table sorted by sym and time, with
+  and without the attribute: 126 against 219 ms for 1,000,000 trades, 247 against 1405 ms for 100 trades ten times.
+* Grouping looks up a key only where it differs from the row before, so sorted and parted columns cost less without any
+  special case. Aggregates stay on all threads past 512 groups, in pieces that grow with the number of groups.
+
 ## Function calls
 
 Measured 2026-11-29 on mains power: commit `f2577d0` and the change below, run back to back, **one run each**. A call

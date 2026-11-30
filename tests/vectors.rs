@@ -2,6 +2,8 @@
 //! at once give what each group gives alone, and `where` reads only the columns a query names without changing what it
 //! can see.
 use kixdb::{Connection, Server};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 fn eval(c: &mut Connection, code: &str) -> String {
     c.eval(code).map(|k| k.to_string()).unwrap_or_else(|e| format!("'{}", e.signal))
@@ -307,4 +309,212 @@ fn text_is_read_and_lists_are_cut_grouped_and_compared_as_item_by_item() {
         agree(&mut c, "a except 2#a", "a where not {any x~/:y}[; 2#a] each a");
         agree(&mut c, "`k xasc 0!`k xgroup ([] k: a,a; v: til 10)", "0!select v by k from ([] k: a,a; v: til 10)");
     }
+}
+
+#[test]
+fn moving_windows_give_what_each_window_gives_alone() {
+    let mut c = Server::new().connect();
+    // (floats that add exactly, so that the order of the additions does not show)
+    for a in ["1 2 0N 4 5 -7 0N 0N 0N 3 9", "5 0N 2 -3 0N 1 1i", "1.5 0n 2 -0.5 4 4 0n 8", "0N 0N 0N", "2000.01.05 0Nd 2000.01.02 2000.01.09"] {
+        c.eval(&format!("a: {a}")).unwrap();
+        for w in [1, 2, 3, 4, 7, 100] {
+            // the items of each window
+            c.eval(&format!("s: {{[i] a (0 | i + 1 - {w}) + til {w} & i + 1}} each til count a")).unwrap();
+            agree(&mut c, &format!("`float${w} mmin a"), "{$[all null x; 0n; `float$min x where not null x]} each s");
+            agree(&mut c, &format!("`float${w} mmax a"), "{$[all null x; 0n; `float$max x where not null x]} each s");
+            agree(&mut c, &format!("`long${w} mcount a"), "`long${sum not null x} each s");
+            if !a.contains("2000") {
+                agree(&mut c, &format!("`float${w} msum a"), "`float${sum x where not null x} each s");
+                agree(&mut c, &format!("{w} mavg a"), "{(sum x) % count x: `float$x where not null x} each s");
+                agree(&mut c, &format!("all (null d) | 1e-9 > abs d: ({w} mdev a) - {{dev x where not null x}} each s"), "1b");
+                agree(&mut c, &format!("null {w} mdev a"), "{all null x} each s");
+            }
+        }
+    }
+    for (code, expected) in [
+        // an infinity that has left a window leaves no trace, and a large number no error
+        ("3 msum 1 0w 1 1 1 1f", "1 0w 0w 0w 3 3"),
+        ("2 mavg 0w -0w 2 4f", "0w 0n -0w 3"),
+        ("2 mdev 1 0w 3 5f", "0 0n 0n 1"),
+        ("last 2 msum 1e17 1 1 1", "2f"),
+        ("2 mmin `s#1 3 5", "1 1 3"),
+        ("type each (3 msum `long$(); 3 mavg `long$(); 3 mcount `long$())", "7 9 6h"),
+    ] {
+        assert_eq!(eval(&mut c, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn reading_along_a_list_and_searching_one_match_the_item_by_item_results() {
+    let mut c = Server::new().connect();
+    for a in NUMBERS.iter().filter(|a| !a.ends_with('b')).chain(&TIMES).chain(&OTHERS) {
+        c.eval(&format!("a: {a}")).unwrap();
+        agree(&mut c, "prev a", "a -1 + til count a");
+        agree(&mut c, "next a", "a 1 + til count a");
+        agree(&mut c, "differ a", "{(x = 0) or not a[x] ~ a x - 1} each til count a");
+        agree(&mut c, "fills a", "{$[null y; x; y]}\\[a]");
+        agree(&mut c, "mins a", "{$[null y; x; null x; y; y < x; y; x]}\\[a]");
+        agree(&mut c, "maxs a", "{$[null y; x; null x; y; y > x; y; x]}\\[a]");
+        c.eval("s: asc a; p: a, reverse a").unwrap();
+        agree(&mut c, "s bin p", "{-1 + sum not s > x} each p");
+        agree(&mut c, "s binr p", "{sum s < x} each p");
+        agree(&mut c, "s bin a 0", "-1 + sum not s > a 0");
+    }
+    for (code, expected) in [
+        ("deltas 5 7 0N 4 10", "5 2 0N 0N 6"),
+        ("sums 1.5 0n 2", "1.5 1.5 3.5"),
+        ("0 10 20 bin -5 0 15 99", "-1 0 1 2"),
+        ("1 3 5 bin 2.5 3.0 7.0", "0 1 2"),
+        ("5 xbar 12 0N -3", "10 0N -5"),
+    ] {
+        assert_eq!(eval(&mut c, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn dictionaries_look_up_many_keys_as_they_do_one() {
+    let mut c = Server::new().connect();
+    for d in [
+        "`a`b`c`b!1 2 3 4",
+        "(`u#10 20 30)!`x`y`z",
+        "`s#10 20 30!1.5 2 3",
+        "`s#`b`d`f!(\"one\"; \"two\"; \"three\")",
+        "(`g#3 1 3 2)!(1 2; 3 4; 5 6; 7 8)",
+    ] {
+        c.eval(&format!("d: {d}")).unwrap();
+        let keys = if d.contains('`') && d.contains("!1 2 3 4") || d.contains("`b`d`f") { "`a`b`c`d`e`g`zz``f`b`b" } else { "5 10 15 20 30 35 1 3 0N 2 10" };
+        agree(&mut c, &format!("d {keys}"), &format!("{{d x}} each {keys}"));
+        // (a few keys, as against more than are looked for one at a time)
+        agree(&mut c, &format!("d 3#{keys}"), &format!("{{d x}} each 3#{keys}"));
+    }
+    for (code, expected) in [
+        ("d: `s#10 20 30!1 2 3; d 5 10 15 30 99", "0N 1 1 3 3"),
+        ("d 25", "2"),
+        ("d 5", "0N"),
+    ] {
+        assert_eq!(eval(&mut c, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn as_of_and_window_joins_agree_however_the_quotes_are_stored() {
+    let mut c = Server::new().connect();
+    c.eval("n: 200; q: ([] s: `a`b`c ((7 * til n) mod 11) mod 3; t: (13 * til n) mod 101; v: til n)").unwrap();
+    c.eval("r: ([] s: `a`b`c`d (til 60) mod 4; t: -3 + (17 * til 60) mod 110)").unwrap();
+    // by sym and time, and by sym alone, so that times within a sym are out of order
+    c.eval("p: `s`t xasc q; update `p#s from `p; u: `s xasc q; update `p#s from `u").unwrap();
+    // the last of the quotes, by time, that is not after each trade
+    c.eval("at: {[q; s; t] i: where (q[`s] = s) & q[`t] <= t; $[count i; q[`v] last i iasc q[`t] i; 0N]}").unwrap();
+    for quotes in ["q", "p", "u"] {
+        agree(&mut c, &format!("exec v from aj[`s`t; r; {quotes}]"), &format!("at[{quotes}]'[r`s; r`t]"));
+    }
+    c.eval("w: (r[`t] - 10; r[`t] + 5)").unwrap();
+    for quotes in ["q", "p"] {
+        for join in ["wj", "wj1"] {
+            // built-in aggregates, and the same as functions of the user's
+            let built_in = format!("{join}[w; `s`t; r; ({quotes}; (sum; `v); (max; `t))]");
+            let own = format!("{join}[w; `s`t; r; ({quotes}; ({{sum x}}; `v); ({{max x}}; `t))]");
+            agree(&mut c, &built_in, &own);
+        }
+    }
+    let empty = "exec v from wj1[(200 300; 201 301); `s`t; ([] s: `a`z; t: 200 300); (q; (first; `v))]";
+    assert_eq!(eval(&mut c, empty), "0N 0N");
+}
+
+#[test]
+fn many_groups_and_runs_of_one_key_give_the_same_totals() {
+    let mut c = Server::new().connect();
+    // (long enough to be shared out, with more groups than fit in a small table and keys in runs and out of them)
+    c.eval("n: 400000; t: ([] g: (til n) mod 3000; r: (til n) div 100; w: 1000000000000 * (til n) div 100; x: til n)").unwrap();
+    for (code, expected) in [
+        ("exec (sum v; sum m) from select v: sum x, m: max x by g from t", "79999800000 1195498500"),
+        ("exec v 0 1 2999 from select v: sum x by g from t", "26733000 26733134 26732867"),
+        ("(value select v: sum x by r from t) ~ value select v: sum x by w from t", "1b"),
+        ("exec (count v; sum v; last v) from select v: sum x by w from t", "4000 79999800000 39994950"),
+    ] {
+        assert_eq!(eval(&mut c, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn verbs_of_two_numbers_give_what_the_loops_over_lists_give() {
+    let mut c = Server::new().connect();
+    // (applied to atoms, many verbs take a short way of their own)
+    let numbers = ["0", "1", "-7", "3", "0N", "0W", "-0W", "9223372036854775806", "0f", "-0f", "2.5", "-4f", "0n", "0w", "-0w"];
+    for a in numbers {
+        for b in numbers {
+            for op in ["+", "-", "*", "%", "=", "<>", "<", "<=", ">", ">=", "&", "|", "div", "mod"] {
+                // (a number and a list of one take the long way)
+                let (atoms, listed) = (format!("({a}) {op} ({b})"), format!("first ({a}) {op} enlist {b}"));
+                match eval(&mut c, &listed) {
+                    error if error.starts_with('\'') => assert_eq!(eval(&mut c, &atoms), error, "{atoms}"),
+                    _ => agree(&mut c, &atoms, &listed),
+                }
+            }
+        }
+        agree(&mut c, &format!("neg ({a})"), &format!("first neg enlist {a}"));
+    }
+    assert_eq!(eval(&mut c, "(not 1b; not 0b; neg 5; neg 0N)"), "(0b;1b;-5;0N)");
+    // in a function, a global and a local change where they are
+    assert_eq!(eval(&mut c, "g: 1; f: {[n] s: 0; i: 0; while[i < n; s+: i; i+: 1; g+: 1]; s}; (g; f 100)"), "101 4950");
+}
+
+#[test]
+fn several_operators_in_one_pass_give_what_they_give_one_at_a_time() {
+    let mut c = Server::new().connect();
+    // (lists long enough to be taken together, with nulls and infinities; `j` is longs, which are not)
+    c.eval("n: 100003; x: n#1.5 0n -2 0w 0 -0w 4; y: n#3 -0.5 0n 0 7.25; z: n#2 2 0n 5; j: n#1 0N 3; s: 10#1 2.5; k: 3; m: 0N; f: 0.5").unwrap();
+    // each verb applied alone, by a function
+    c.eval("g: {[v; a; b] $[v = \"+\"; a + b; v = \"-\"; a - b; v = \"*\"; a * b; a % b]}").unwrap();
+    for e in [
+        "(x*y)+z-x", "x%y%z", "(x-y)*(z-x)", "x+y+z+x+y", "((x*y)+z)*(x-y)+z*z", "1-x*2.5", "f*x+k", "(x+m)-y", "x*1-f", "(k+k)*x",
+        // a part that is not floats is worked out where it stands, long arithmetic as longs
+        "x*9223372036854775806+5", "(j*j)+x", "x+j*k", "(x*y)+j", "(s*s)+s", "(x*y)+5i", "(x*y)+2000.01.01",
+        // more verbs than are left pending at once, a single verb, and parts that are not arithmetic
+        "x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x*y",
+        "x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x+x*y", "x*y", "(reverse x)+y*sums z",
+    ] {
+        let parts = one_at_a_time(e);
+        agree(&mut c, e, &parts);
+        assert_eq!(eval(&mut c, &format!("type {e}")), eval(&mut c, &format!("type {parts}")), "{e}");
+    }
+    // what signals, signals as it would one verb at a time
+    for code in ["(x*y)+s", "(x*s)+y", "x+y*`a", "(x*y)+nothing", "nothing+x*y", "nothing+x*`a", "(x*`a)+nothing"] {
+        let expected = eval(&mut c, &one_at_a_time(code));
+        assert!(expected.starts_with('\''), "{code}: {expected}");
+        assert_eq!(eval(&mut c, code), expected, "{code}");
+    }
+    assert_eq!(eval(&mut c, "{[a; b] (a * b) + a - 1}[x; y] ~ (x * y) + x - 1"), "1b");
+    assert_eq!(eval(&mut c, "t: ([] p: x; d: y); (exec sum p * (1 - d) * 1 + d from t) ~ sum t[`p] * {x} (1 - t`d) * {x} 1 + t`d"), "1b");
+    assert_eq!(eval(&mut c, "(2+3*4; {x + y * 2}[1; 0N]; 1 2 + 3 * 4)"), "(14;0N;13 14)");
+    // what an argument changes, a verb that was noted before it does not see
+    assert_eq!(eval(&mut c, "g: 100003#1 2f; r: {g[0]: 100f; first g}[] + g * 2; (r 0 1; first g)"), "(102 104f;100f)");
+}
+
+#[test]
+fn a_chain_of_verbs_too_long_to_leave_pending_as_a_whole_is_worked_out_in_parts() {
+    // (in a shell of its own, where the threads that share the work have the stacks that a program gives them, and not
+    // the large ones that tests are given)
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_kix")).env_remove("RUST_MIN_STACK").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let script = b"one: 100003#1f\nt: {(+; `one; x)}/[20000; `one]\n(first; last)@\\: eval t\n\\\\\n";
+    shell.stdin.take().unwrap().write_all(script).unwrap();
+    let ran = shell.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "20001 20001f", "{}", ran.status);
+}
+
+/// `e` with every verb applied by the function `g`, which keeps them apart.
+fn one_at_a_time(e: &str) -> String {
+    // the verbs of q group from the right: the first one outside brackets is applied last
+    let mut depth = 0;
+    for (at, ch) in e.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '+' | '-' | '*' | '%' if depth == 0 => {
+                return format!("g[\"{ch}\"; {}; {}]", one_at_a_time(&e[..at]), one_at_a_time(&e[at + 1..]));
+            }
+            _ => {}
+        }
+    }
+    e.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).map_or_else(|| e.to_string(), one_at_a_time)
 }

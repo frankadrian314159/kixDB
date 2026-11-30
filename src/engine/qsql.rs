@@ -28,7 +28,7 @@ fn applies_each(e: &Expr) -> bool {
 pub const DYNAMIC: [&str; 6] = ["value", "get", "eval", "reval", "system", ".Q.v"];
 
 /// Verbs that give one value for the values of a group.
-const AGGREGATES: [&str; 13] =
+pub(crate) const AGGREGATES: [&str; 13] =
     ["sum", "count", "avg", "min", "max", "first", "last", "med", "prd", "var", "dev", "svar", "sdev"];
 /// Verbs that work item by item, with one argument and with two.
 const ITEMWISE_UNARY: [&str; 12] =

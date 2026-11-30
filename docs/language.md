@@ -120,6 +120,9 @@ debug builds), and a thread of a program that embeds the engine as many as its s
 | files, handles | `hopen hclose hcount hsym hdel key read0 read1 save load rsave rload csv 0: 1: -25! -30! -1 -2 1 2` ([storage.md](storage.md#files-and-tables-on-disk), [ipc.md](ipc.md#sending-to-clients)) |
 | iterators | `each peach over scan prior` (`peach` runs pure functions across threads) |
 
+`msum`, `mavg` and `mdev` of floating point numbers may differ in their last digits from the same numbers added from
+left to right. Rounding errors do not build up along the list, and an infinity that has left a window leaves no trace.
+
 `.z.p .z.P .z.d .z.D .z.t .z.T .z.n .z.N .z.z .z.Z` give the time and date; `.z.u .z.i .z.o .z.K .z.k .z.h .z.c .z.l
 .z.q .z.r` the user and process (`.z.K` is 4.1 and `.z.k` the date that kdb+ 4.1 was released); `.z.x .z.X .z.f` the command line (`.z.x`: the arguments after `--`; passwords show as
 `***`); `.z.w .z.a .z.H .z.W` connections ([ipc.md](ipc.md#callbacks)). Date and time parts are read with

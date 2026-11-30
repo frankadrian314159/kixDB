@@ -13,7 +13,8 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::ops::Range;
-use crate::engine::typed;
+use crate::engine::typed::{self, Along};
+use crate::engine::windows::{self, Moving};
 use crate::engine::{builtins, rows};
 use crate::engine::rows::Set as SetOp;
 use crate::engine::par;
@@ -858,11 +859,19 @@ pub(crate) fn group_ids(cols: &[ColVec], nrows: usize) -> Vec<usize> {
         }
     }
     // split the groups made so far by one more column, and count the groups there are then
-    fn refine<T: Hash + Eq>(ids: &mut [usize], keys: impl Iterator<Item = T>) -> usize {
-        let mut seen = HashMap::new();
+    fn refine<T: Hash + Eq + Clone>(ids: &mut [usize], keys: impl Iterator<Item = T>) -> usize {
+        // (a row like the one before it, as in a column that is sorted or parted, is not looked up again)
+        let (mut seen, mut last) = (HashMap::new(), None);
         for (id, key) in ids.iter_mut().zip(keys) {
-            let next = seen.len();
-            *id = *seen.entry((*id, key)).or_insert(next);
+            let (row, next) = ((*id, key), seen.len());
+            *id = match &last {
+                Some((before, number)) if *before == row => *number,
+                _ => {
+                    let number = *seen.entry(row.clone()).or_insert(next);
+                    last = Some((row, number));
+                    number
+                }
+            };
         }
         seen.len()
     }
@@ -978,13 +987,15 @@ fn fold_by_ids<A: Clone + Send + Sync>(
     step: impl Fn(&mut A, usize) + Sync,
     merge: impl Fn(&mut A, A),
 ) -> Vec<A> {
-    let mut out = if par::split(gids.len()) && buckets <= 513 {
-        const CHUNK: usize = 32_768;
+    // (each piece has a total for every group, so pieces grow with the number of groups; not with that of threads, so
+    // that sums of floating point numbers do not depend on it)
+    let piece = buckets.saturating_mul(16).max(32_768);
+    let mut out = if par::split(gids.len()) && gids.len() / 2 >= piece {
         let parts: Vec<Vec<A>> = gids
-            .par_chunks(CHUNK)
+            .par_chunks(piece)
             .enumerate()
             .map(|(c, chunk)| {
-                let base = c * CHUNK;
+                let base = c * piece;
                 let mut acc = vec![init.clone(); buckets];
                 for (i, &g) in chunk.iter().enumerate() {
                     step(&mut acc[g as usize], base + i);
@@ -2057,13 +2068,13 @@ fn var_op(x: &K, sample: bool, sqrt_out: bool) -> KResult<K> {
 fn running_sum(x: &K) -> KResult<K> {
     let K::Vector(cv) = x else { return Ok(x.clone()) };
     if matches!(cv, ColVec::Float(_, _) | ColVec::Real(_, _)) {
-        let fs = cv.as_f64_vec().unwrap();
+        let fs = floats(cv).unwrap();
         let mut s = 0.0;
-        let out: Vec<f64> = fs.into_iter().map(|v| { if !v.is_nan() { s += v; } s }).collect();
+        let out: Vec<f64> = fs.iter().map(|&v| { if !v.is_nan() { s += v; } s }).collect();
         Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(out))))
-    } else if let Some(is) = cv.as_i64_vec() {
+    } else if let Some(is) = longs(cv) {
         let mut s = 0i64;
-        let out: Vec<i64> = is.into_iter().map(|v| { if v != NULL_LONG { s = s.wrapping_add(v); } s }).collect();
+        let out: Vec<i64> = is.iter().map(|&v| { if v != NULL_LONG { s = s.wrapping_add(v); } s }).collect();
         Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(out))))
     } else {
         Err(KError::ty("sums requires numeric vector"))
@@ -2088,6 +2099,9 @@ fn running_prd(x: &K) -> KResult<K> {
 
 fn running_minmax(x: &K, is_min: bool) -> KResult<K> {
     let K::Vector(cv) = x else { return Ok(x.clone()) };
+    if let Some(done) = typed::along(cv, if is_min { Along::Mins } else { Along::Maxs }) {
+        return Ok(K::Vector(done));
+    }
     let mut out = Vec::with_capacity(cv.len());
     let mut cur: Option<K> = None;
     for i in 0..cv.len() {
@@ -2131,25 +2145,15 @@ fn deltas_op(x: &K) -> KResult<K> {
     }
     let K::Vector(cv) = x else { return Ok(x.clone()) };
     if matches!(cv, ColVec::Float(_, _) | ColVec::Real(_, _)) {
-        let fs = cv.as_f64_vec().unwrap();
-        let mut out = Vec::with_capacity(fs.len());
-        for i in 0..fs.len() {
-            out.push(if i == 0 { fs[0] } else { fs[i] - fs[i - 1] });
-        }
-        Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(out))))
-    } else if let Some(is) = cv.as_i64_vec() {
-        let mut out = Vec::with_capacity(is.len());
-        for i in 0..is.len() {
-            let v = if i == 0 {
-                is[0]
-            } else if is[i] == NULL_LONG || is[i - 1] == NULL_LONG {
-                NULL_LONG
-            } else {
-                is[i].wrapping_sub(is[i - 1])
-            };
-            out.push(v);
-        }
-        Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(out))))
+        let fs = floats(cv).unwrap();
+        Ok(float_vec(par::tabulate(fs.len(), |i| if i == 0 { fs[0] } else { fs[i] - fs[i - 1] })))
+    } else if let Some(is) = longs(cv) {
+        let apart = |i: usize| match i {
+            0 => is[0],
+            _ if is[i] == NULL_LONG || is[i - 1] == NULL_LONG => NULL_LONG,
+            _ => is[i].wrapping_sub(is[i - 1]),
+        };
+        Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(par::tabulate(is.len(), apart)))))
     } else {
         Err(KError::ty("deltas requires numeric vector"))
     }
@@ -2167,11 +2171,18 @@ fn ratios_op(x: &K) -> KResult<K> {
 
 fn differ_op(x: &K) -> KResult<K> {
     let K::Vector(cv) = x else { return Ok(K::Bool(true)) };
-    Ok(bool_vec(Bools::from_fn(cv.len(), |i| i == 0 || cv.get_atom(i) != cv.get_atom(i - 1))))
+    // (items other than floating point ones are alike when their bits are)
+    Ok(bool_vec(match cv.key_bits().filter(|_| !is_float(cv)) {
+        Some(bits) => Bools::from_fn(cv.len(), |i| i == 0 || bits[i] != bits[i - 1]),
+        None => Bools::from_fn(cv.len(), |i| i == 0 || cv.get_atom(i) != cv.get_atom(i - 1)),
+    }))
 }
 
 fn shift_op(x: &K, delta: isize) -> KResult<K> {
     let K::Vector(cv) = x else { return Ok(K::Null) };
+    if let Some(done) = typed::along(cv, if delta < 0 { Along::Prev } else { Along::Next }) {
+        return Ok(K::Vector(done));
+    }
     let len = cv.len() as isize;
     let idx: Vec<i64> = (0..len)
         .map(|i| {
@@ -2184,6 +2195,9 @@ fn shift_op(x: &K, delta: isize) -> KResult<K> {
 
 fn fills_op(x: &K) -> KResult<K> {
     let K::Vector(cv) = x else { return Ok(x.clone()) };
+    if let Some(done) = typed::along(cv, Along::Fills) {
+        return Ok(K::Vector(done));
+    }
     let mut out = Vec::with_capacity(cv.len());
     let mut last = cv.null_atom();
     for i in 0..cv.len() {
@@ -2379,12 +2393,12 @@ pub fn eval_binary_prim(op: &str, lhs: &K, rhs: &K) -> KResult<K> {
         "xcol" => xcol_op(lhs, rhs),
         "xcols" => xcols_op(lhs, rhs),
         "xgroup" => xgroup_op(lhs, rhs),
-        "mavg" => moving_op(lhs, rhs, MovingKind::Avg),
-        "msum" => moving_op(lhs, rhs, MovingKind::Sum),
-        "mcount" => moving_op(lhs, rhs, MovingKind::Count),
-        "mmin" => moving_op(lhs, rhs, MovingKind::Min),
-        "mmax" => moving_op(lhs, rhs, MovingKind::Max),
-        "mdev" => moving_op(lhs, rhs, MovingKind::Dev),
+        "mavg" => moving_op(lhs, rhs, Moving::Avg),
+        "msum" => moving_op(lhs, rhs, Moving::Sum),
+        "mcount" => moving_op(lhs, rhs, Moving::Count),
+        "mmin" => moving_op(lhs, rhs, Moving::Min),
+        "mmax" => moving_op(lhs, rhs, Moving::Max),
+        "mdev" => moving_op(lhs, rhs, Moving::Dev),
         "ema" => ema_op(lhs, rhs),
         "wavg" => weighted_op(lhs, rhs, true),
         "wsum" => weighted_op(lhs, rhs, false),
@@ -2703,7 +2717,7 @@ fn div_mod_op(lhs: &K, rhs: &K, div: bool) -> KResult<K> {
 }
 
 /// `a div b` (the quotient rounded down) or `a mod b` (what is left, with the sign of `b`).
-fn div_mod(a: &K, b: &K, div: bool) -> KResult<K> {
+pub(crate) fn div_mod(a: &K, b: &K, div: bool) -> KResult<K> {
     if matches!(a, K::Float(_) | K::Real(_)) || matches!(b, K::Float(_) | K::Real(_)) {
         let (x, y) = (a.as_f64()?, b.as_f64()?);
         let q = (x / y).floor();
@@ -3007,6 +3021,14 @@ fn floats(c: &ColVec) -> Option<Cow<'_, [f64]>> {
     match c {
         ColVec::Float(_, v) => Some(Cow::Borrowed(v.as_slice())),
         other => other.as_f64_vec().map(Cow::Owned),
+    }
+}
+
+/// A numeric or temporal vector other than a floating point one as longs, nulls as the long's.
+fn longs(c: &ColVec) -> Option<Cow<'_, [i64]>> {
+    match c {
+        ColVec::Long(_, v) | ColVec::Timestamp(_, v) | ColVec::Timespan(_, v) => Some(Cow::Borrowed(v.as_slice())),
+        other => other.as_i64_vec().map(Cow::Owned),
     }
 }
 
@@ -4264,18 +4286,18 @@ fn xbar_op(lhs: &K, rhs: &K) -> KResult<K> {
             Ok(K::Float(if v.is_nan() { f64::NAN } else { kf * (v / kf).floor() }))
         }
         K::Vector(cv) => match cv {
-            ColVec::Long(_, xs) => Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(xs.iter().map(|&v| bar_i64(v)).collect())))),
-            ColVec::Int(_, xs) => Ok(K::Vector(ColVec::Int(Attr::None, Arc::new(xs.iter().map(|&v| bar_i32(v)).collect())))),
-            ColVec::Date(_, xs) => Ok(K::Vector(ColVec::Date(Attr::None, Arc::new(xs.iter().map(|&v| bar_i32(v)).collect())))),
-            ColVec::Month(_, xs) => Ok(K::Vector(ColVec::Month(Attr::None, Arc::new(xs.iter().map(|&v| bar_i32(v)).collect())))),
-            ColVec::Minute(_, xs) => Ok(K::Vector(ColVec::Minute(Attr::None, Arc::new(xs.iter().map(|&v| bar_i32(v)).collect())))),
-            ColVec::Second(_, xs) => Ok(K::Vector(ColVec::Second(Attr::None, Arc::new(xs.iter().map(|&v| bar_i32(v)).collect())))),
-            ColVec::Time(_, xs) => Ok(K::Vector(ColVec::Time(Attr::None, Arc::new(xs.iter().map(|&v| bar_i32(v)).collect())))),
-            ColVec::Timestamp(_, xs) => Ok(K::Vector(ColVec::Timestamp(Attr::None, Arc::new(xs.iter().map(|&v| bar_i64(v)).collect())))),
-            ColVec::Timespan(_, xs) => Ok(K::Vector(ColVec::Timespan(Attr::None, Arc::new(xs.iter().map(|&v| bar_i64(v)).collect())))),
+            ColVec::Long(_, xs) => Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(par::map(xs, |&v| bar_i64(v)))))),
+            ColVec::Int(_, xs) => Ok(K::Vector(ColVec::Int(Attr::None, Arc::new(par::map(xs, |&v| bar_i32(v)))))),
+            ColVec::Date(_, xs) => Ok(K::Vector(ColVec::Date(Attr::None, Arc::new(par::map(xs, |&v| bar_i32(v)))))),
+            ColVec::Month(_, xs) => Ok(K::Vector(ColVec::Month(Attr::None, Arc::new(par::map(xs, |&v| bar_i32(v)))))),
+            ColVec::Minute(_, xs) => Ok(K::Vector(ColVec::Minute(Attr::None, Arc::new(par::map(xs, |&v| bar_i32(v)))))),
+            ColVec::Second(_, xs) => Ok(K::Vector(ColVec::Second(Attr::None, Arc::new(par::map(xs, |&v| bar_i32(v)))))),
+            ColVec::Time(_, xs) => Ok(K::Vector(ColVec::Time(Attr::None, Arc::new(par::map(xs, |&v| bar_i32(v)))))),
+            ColVec::Timestamp(_, xs) => Ok(K::Vector(ColVec::Timestamp(Attr::None, Arc::new(par::map(xs, |&v| bar_i64(v)))))),
+            ColVec::Timespan(_, xs) => Ok(K::Vector(ColVec::Timespan(Attr::None, Arc::new(par::map(xs, |&v| bar_i64(v)))))),
             ColVec::Float(_, xs) => {
                 let kf = k as f64;
-                Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(xs.iter().map(|&v| if v.is_nan() { f64::NAN } else { kf * (v / kf).floor() }).collect()))))
+                Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(par::map(xs, |&v| if v.is_nan() { f64::NAN } else { kf * (v / kf).floor() })))))
             }
             _ => Err(KError::ty("xbar requires numeric or temporal vector")),
         },
@@ -4283,103 +4305,12 @@ fn xbar_op(lhs: &K, rhs: &K) -> KResult<K> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum MovingKind {
-    Avg,
-    Sum,
-    Count,
-    Min,
-    Max,
-    Dev,
-}
-
-fn moving_op(lhs: &K, rhs: &K, kind: MovingKind) -> KResult<K> {
+fn moving_op(lhs: &K, rhs: &K, kind: Moving) -> KResult<K> {
     let w = lhs.as_i64()?.max(1) as usize;
     let K::Vector(cv) = rhs else {
         return Err(KError::ty("moving window requires vector RHS"));
     };
-    let fs = cv.as_f64_vec().ok_or_else(|| KError::ty("moving window requires numeric vector"))?;
-    let n = fs.len();
-    match kind {
-        MovingKind::Count => {
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let s = i.saturating_sub(w - 1);
-                out.push(fs[s..=i].iter().filter(|v| !v.is_nan()).count() as i32);
-            }
-            Ok(K::Vector(ColVec::Int(Attr::None, Arc::new(out))))
-        }
-        MovingKind::Sum => {
-            if let Some(is) = cv.as_i64_vec() {
-                let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    let s = i.saturating_sub(w - 1);
-                    out.push(wrapping_total(&is[s..=i]));
-                }
-                return Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(out))));
-            }
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let s = i.saturating_sub(w - 1);
-                out.push(fs[s..=i].iter().filter(|v| !v.is_nan()).sum());
-            }
-            Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(out))))
-        }
-        MovingKind::Avg => {
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let s = i.saturating_sub(w - 1);
-                let mut sum = 0.0;
-                let mut cnt = 0usize;
-                for &v in &fs[s..=i] {
-                    if !v.is_nan() {
-                        sum += v;
-                        cnt += 1;
-                    }
-                }
-                out.push(if cnt == 0 { f64::NAN } else { sum / (cnt as f64) });
-            }
-            Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(out))))
-        }
-        MovingKind::Min | MovingKind::Max => {
-            let is_min = matches!(kind, MovingKind::Min);
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let s = i.saturating_sub(w - 1);
-                let mut best: Option<K> = None;
-                for j in s..=i {
-                    let a = cv.get_atom(j);
-                    if a.is_null() {
-                        continue;
-                    }
-                    best = Some(match best {
-                        None => a,
-                        Some(cur) => {
-                            let cmp = a.k_cmp(&cur);
-                            if (is_min && cmp == Ordering::Less) || (!is_min && cmp == Ordering::Greater) { a } else { cur }
-                        }
-                    });
-                }
-                out.push(best.unwrap_or_else(|| cv.null_atom()));
-            }
-            Ok(K::Vector(ColVec::from_atoms(out)))
-        }
-        MovingKind::Dev => {
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let s = i.saturating_sub(w - 1);
-                let vals: Vec<f64> = fs[s..=i].iter().copied().filter(|v| !v.is_nan()).collect();
-                if vals.is_empty() {
-                    out.push(f64::NAN);
-                } else {
-                    let m = vals.iter().sum::<f64>() / (vals.len() as f64);
-                    let var = vals.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / (vals.len() as f64);
-                    out.push(var.sqrt());
-                }
-            }
-            Ok(K::Vector(ColVec::Float(Attr::None, Arc::new(out))))
-        }
-    }
+    windows::moving(kind, w, cv).map(K::Vector).ok_or_else(|| KError::ty("moving window requires numeric vector"))
 }
 
 fn ema_op(lhs: &K, rhs: &K) -> KResult<K> {
@@ -4464,49 +4395,25 @@ fn cov_cor_op(lhs: &K, rhs: &K, corr: bool) -> KResult<K> {
 
 // ----- Binary Search (`bin` / `binr`), Table Verbs, Set Ops -----------------
 
-fn bin_one(cv: &ColVec, target: &K, right: bool) -> i64 {
-    if cv.is_empty() {
-        return if right { 0 } else { -1 };
-    }
-    if right {
-        // `binr`: first index `i` where `cv[i] >= target` (`len` if none)
-        let mut lo = 0usize;
-        let mut hi = cv.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if cv.get_atom(mid).k_cmp(target) == Ordering::Less {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo as i64
-    } else {
-        // `bin`: last index `i` where `cv[i] <= target` (`-1` if `target < cv[0]`)
-        let mut lo = 0usize;
-        let mut hi = cv.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if cv.get_atom(mid).k_cmp(target) != Ordering::Greater {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        (lo as i64) - 1
-    }
-}
-
+/// `bin`: for each item of `rhs` the last place `i` of the sorted `lhs` with `lhs[i] <= x` (`-1` if there is none);
+/// `binr` (`right`): the first with `lhs[i] >= x` (`count lhs` if there is none).
 fn bin_search_op(lhs: &K, rhs: &K, right: bool) -> KResult<K> {
     let K::Vector(sorted) = lhs else {
         return Err(KError::ty("bin/binr LHS must be a sorted vector"));
     };
-    if let K::Vector(probes) = rhs {
-        let out: Vec<i64> = (0..probes.len()).map(|i| bin_one(sorted, &probes.get_atom(i), right)).collect();
-        Ok(K::Vector(ColVec::Long(Attr::None, Arc::new(out))))
-    } else {
-        Ok(K::Long(bin_one(sorted, rhs, right)))
-    }
+    let probes = match rhs {
+        K::Vector(probes) => probes.clone(),
+        atom => ColVec::from_atoms(vec![atom.clone()]),
+    };
+    let order = typed::comparer(sorted, &probes);
+    let place = |j: usize| match right {
+        true => typed::partition(sorted.len(), |i| order(i, j) == Ordering::Less) as i64,
+        false => typed::partition(sorted.len(), |i| order(i, j) != Ordering::Greater) as i64 - 1,
+    };
+    Ok(match rhs {
+        K::Vector(_) => K::Vector(ColVec::Long(Attr::None, Arc::new(par::tabulate(probes.len(), place)))),
+        _ => K::Long(place(0)),
+    })
 }
 
 pub(crate) fn extract_sym_list(k: &K) -> KResult<Vec<SymId>> {
@@ -4746,6 +4653,12 @@ pub fn dict_lookup(d: &Dict, key: &K) -> KResult<K> {
         }
     }
     if let K::Vector(kv) = key {
+        // many keys of the simple type of the dictionary's own are found together, as `?` finds them
+        if let (K::Vector(held), K::Vector(vals)) = (&*d.keys, &*d.vals) {
+            if !kv.is_empty() && kv.type_num() == held.type_num() && !held.is_list() && !matches!(held, ColVec::Enum(..)) {
+                return lookup_all(held, vals, kv);
+            }
+        }
         // (a string is one key, unless the keys are characters)
         if !matches!(kv, ColVec::Char(_, _)) || matches!(&*d.keys, K::Vector(ColVec::Char(_, _))) {
             let mut out = Vec::with_capacity(kv.len());
@@ -4758,15 +4671,22 @@ pub fn dict_lookup(d: &Dict, key: &K) -> KResult<K> {
     let K::Vector(keys_cv) = &*d.keys else {
         return Err(KError::ty("corrupt dictionary keys"));
     };
-    if let Some(i) = keys_cv.position(key) {
-        return index_k(&d.vals, &[Some(K::Long(i as i64))]);
-    }
     // (with sorted keys, a missing key has the value of the greatest key below it)
-    if keys_cv.attr() == Attr::Sorted {
-        let below = (0..keys_cv.len()).take_while(|&i| keys_cv.get_atom(i).k_cmp(key) == Ordering::Less).count();
-        if below > 0 {
-            return index_k(&d.vals, &[Some(K::Long(below as i64 - 1))]);
+    let found = match keys_cv.attr() {
+        Attr::Sorted => {
+            let wanted = ColVec::from_atoms(vec![key.clone()]);
+            let order = typed::comparer(keys_cv, &wanted);
+            let below = typed::partition(keys_cv.len(), |i| order(i, 0) == Ordering::Less);
+            let there = below < keys_cv.len() && keys_cv.slice(below, 1).position(key).is_some();
+            if there { Some(below) } else { below.checked_sub(1) }
         }
+        _ => match crate::index::find_first(keys_cv, key) {
+            Some(i) => Some(i).filter(|&i| i < keys_cv.len()),
+            None => keys_cv.position(key),
+        },
+    };
+    if let Some(i) = found {
+        return index_k(&d.vals, &[Some(K::Long(i as i64))]);
     }
     // Missing key in kdb+ returns a typed null of the value vector!
     if let K::Vector(vals_cv) = &*d.vals {
@@ -4774,6 +4694,27 @@ pub fn dict_lookup(d: &Dict, key: &K) -> KResult<K> {
     } else {
         Ok(K::Null)
     }
+}
+
+/// The values of a dictionary for each of the keys `wanted`, which are of the type of its keys `held`.
+fn lookup_all(held: &ColVec, vals: &ColVec, wanted: &ColVec) -> KResult<K> {
+    let found = find_or_roll_op(&K::Vector(held.clone()), &K::Vector(wanted.clone()))?;
+    let K::Vector(ColVec::Long(_, found)) = found else { unreachable!("`?` of two simple lists gives longs") };
+    let order = typed::comparer(held, wanted);
+    let places = par::tabulate(found.len(), |j| {
+        let place = found[j] as usize;
+        if place < held.len() || held.attr() != Attr::Sorted {
+            return place;
+        }
+        typed::partition(held.len(), |i| order(i, j) == Ordering::Less).checked_sub(1).unwrap_or(held.len())
+    });
+    Ok(K::Vector(match vals {
+        // (a missing value of a list of lists is a null)
+        ColVec::General(..) | ColVec::Strings(..) => {
+            ColVec::from_atoms(places.into_iter().map(|p| if p < held.len() { vals.get_atom(p) } else { K::Null }).collect())
+        }
+        _ => vals.gather(&places),
+    }))
 }
 
 pub fn index_k(target: &K, args: &[Option<K>]) -> KResult<K> {

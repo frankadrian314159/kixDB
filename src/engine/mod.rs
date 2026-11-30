@@ -1,10 +1,12 @@
 //! `q` workspace state, session state, expression evaluator, lambdas, projections, adverbs,
 //! protected evaluation (`@[f;x;h]` / `.[f;args;h]`), views (`::`), and system commands (`\...`).
 mod amend;
+mod atoms;
 pub mod joins;
 pub mod builtins;
 mod dotz;
 mod enums;
+mod fuse;
 pub mod files;
 mod hdb;
 mod json;
@@ -19,6 +21,7 @@ mod shell;
 pub mod writes;
 pub mod tree;
 mod typed;
+mod windows;
 
 use crate::ast::Expr;
 use crate::error::{KError, KResult};
@@ -191,7 +194,8 @@ const NOT_ON_A_CLUSTER: [&str; 4] = [".z.pg", ".z.ps", ".z.ts", ".z.vs"];
 
 pub struct Workspace {
     pub host: Arc<Host>,
-    pub vars: Shared<HashMap<SymId, K>>,
+    /// (with the faster hash function: every use of a global looks it up)
+    pub vars: Shared<foldhash::HashMap<SymId, K>>,
     pub views: Shared<HashMap<SymId, ViewDef>>,
     pub dist: Shared<HashMap<SymId, DistMode>>,
     pub partitioned: Shared<HashMap<SymId, PartitionedTable>>,
@@ -979,12 +983,17 @@ impl<'a> Engine<'a> {
     }
 
     fn eval_step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+        self.deeper(|engine| engine.step(expr))
+    }
+
+    /// Evaluate a level further into an expression.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         // (an expression may nest more deeply than the stack of the thread has room for, which is seen to every so many
         // levels, as looking costs time)
         self.levels += 1;
         let result = match self.levels % 32 {
-            0 => crate::limits::with_stack(|| self.step(expr)),
-            _ => self.step(expr),
+            0 => crate::limits::with_stack(|| f(self)),
+            _ => f(self),
         };
         self.levels -= 1;
         result
@@ -1078,6 +1087,10 @@ impl<'a> Engine<'a> {
 
             Expr::Binary { op, lhs, rhs } => {
                 let op_name = resolve(*op);
+                // (arithmetic of large lists of floats goes through them once, however many verbs there are)
+                if let Some(op) = fuse::together(op_name, lhs, rhs) {
+                    return self.eval_arithmetic(op, op_name, lhs, rhs);
+                }
                 // Fuse `k sublist ... xasc/xdesc table` and chained `xasc`/`xdesc` into one MSD / Top-K sort pass.
                 if op_name == "sublist"
                     && matches!(&**rhs, Expr::Binary { op: rop, .. } if matches!(resolve(*rop), "xasc" | "xdesc"))
@@ -1430,6 +1443,9 @@ impl<'a> Engine<'a> {
 
     fn eval_unary_dispatch(&mut self, op: SymId, x: &K) -> KResult<K> {
         let name = resolve(op);
+        if let Some(done) = atoms::unary(name, x) {
+            return Ok(done);
+        }
         let x = &*ops::unary_given(name, x);
         match name {
             "tables" => {
@@ -1528,6 +1544,9 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn eval_binary_dispatch(&mut self, op: &str, lhs: &K, rhs: &K) -> KResult<K> {
+        if let Some(done) = atoms::binary(op, lhs, rhs) {
+            return Ok(done);
+        }
         let (lhs, rhs) = ops::binary_given(op, lhs, rhs);
         let (lhs, rhs) = (&*lhs, &*rhs);
         if let (K::Sym(name), "xasc" | "xdesc" | "xkey" | "xcol" | "xcols") = (rhs, op) {
