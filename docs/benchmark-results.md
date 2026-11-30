@@ -1,5 +1,26 @@
 # Benchmark results: scale factor 0.3
 
+## Several operators in one pass
+
+Measured 2026-11-29 on mains power: commit `56a3390` and this change, run back to back, **one run each**, on 6 cores.
+`+ - * %` of large lists of floats, with one operator among the arguments of another, now go through the lists once, a
+piece at a time on all threads, instead of making a list for each operator ([fuse.rs](../src/engine/fuse.rs)). The
+expressions are over 10,000,000 floats unless stated, each 30 times (milliseconds for all 30):
+
+| Expression | Before | now |
+| --- | ---: | ---: |
+| `x*y` (one operator, which goes the old way) | 393 | 392 |
+| `x*y+z` | 900 | 502 |
+| `(x*y)+z-x` | 1294 | 596 |
+| `sum x*(1-y)*1+z` | 1747 | 606 |
+| `x+y+z+x+y+z+x+y+z` | 3527 | 521 |
+| `(a*b)+a-b` of 100,000 items, 3,000 times | 1882 | 318 |
+
+* A list shorter than 100,000 items, or one that is not of floats, goes the old way, operator by operator.
+* TPC-H (0.27 s) and TPC-DS (0.11 s) took as long as before, so their arithmetic is presumably a small part of them.
+* Loops over single numbers took 3% to 5% longer where an expression has several operators (30,000,000 of `a+b+a+b`:
+  4097 to 4311 ms), less than the same binary varied from run to run (about 10%).
+
 ## Loops over single numbers
 
 Measured 2026-11-29 **on battery**, which is slower than mains power: commit `92d734f` and this section's change and

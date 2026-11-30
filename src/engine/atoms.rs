@@ -4,7 +4,8 @@
 use crate::engine::ops::div_mod;
 use crate::types::*;
 
-fn float(n: i64) -> f64 {
+/// A long as a float, its null as the float's.
+pub(super) fn float(n: i64) -> f64 {
     if n == NULL_LONG { f64::NAN } else { n as f64 }
 }
 

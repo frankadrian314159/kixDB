@@ -6,6 +6,7 @@ pub mod joins;
 pub mod builtins;
 mod dotz;
 mod enums;
+mod fuse;
 pub mod files;
 mod hdb;
 mod json;
@@ -982,12 +983,17 @@ impl<'a> Engine<'a> {
     }
 
     fn eval_step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+        self.deeper(|engine| engine.step(expr))
+    }
+
+    /// Evaluate a level further into an expression.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         // (an expression may nest more deeply than the stack of the thread has room for, which is seen to every so many
         // levels, as looking costs time)
         self.levels += 1;
         let result = match self.levels % 32 {
-            0 => crate::limits::with_stack(|| self.step(expr)),
-            _ => self.step(expr),
+            0 => crate::limits::with_stack(|| f(self)),
+            _ => f(self),
         };
         self.levels -= 1;
         result
@@ -1081,6 +1087,10 @@ impl<'a> Engine<'a> {
 
             Expr::Binary { op, lhs, rhs } => {
                 let op_name = resolve(*op);
+                // (arithmetic of large lists of floats goes through them once, however many verbs there are)
+                if let Some(op) = fuse::together(op_name, lhs, rhs) {
+                    return self.eval_arithmetic(op, op_name, lhs, rhs);
+                }
                 // Fuse `k sublist ... xasc/xdesc table` and chained `xasc`/`xdesc` into one MSD / Top-K sort pass.
                 if op_name == "sublist"
                     && matches!(&**rhs, Expr::Binary { op: rop, .. } if matches!(resolve(*rop), "xasc" | "xdesc"))
