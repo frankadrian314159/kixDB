@@ -1,5 +1,45 @@
 # Benchmark results: scale factor 0.3
 
+## Windows, scans, joins and grouping
+
+Measured 2026-11-29 **on battery**, which is slower than mains power: commit `92d734f` and this change, run back to
+back, **one run each**, on 6 cores. Milliseconds, over 10,000,000 items unless stated:
+
+| Workload | Before | now |
+| --- | ---: | ---: |
+| `1000 msum`, 1,000,000 longs | 933 | 12 |
+| `1000 msum`, 1,000,000 floats | 2848 | 13 |
+| `1000 mavg`, 1,000,000 | 1692 | 18 |
+| `5 mavg`, 1,000,000 | 20 | 21 |
+| `1000 mcount`, 1,000,000 | 313 | 13 |
+| `1000 mmin`, 1,000,000 | 24463 | 40 |
+| `20 mmax`, 1,000,000 | 580 | 41 |
+| `1000 mdev`, 1,000,000 | 7370 | 33 |
+| `mins` / `maxs` | 621 / 583 | 36 / 38 |
+| `fills` / `differ` | 453 / 313 | 41 / 21 |
+| `prev` / `next` | 71 / 73 | 22 / 25 |
+| `sums` / `deltas` | 33 / 72 | 30 / 24 |
+| `5 xbar` | 54 | 21 |
+| `bin`, 1,000,000 in 10,000,000 | 1387 | 163 |
+| 100,000 keys looked up in a dictionary of 10,000 | 312 | 6 |
+| 10,000 keys in a sorted (step) dictionary of 10,000 | 572 | 2 |
+| `aj`, 1,000,000 trades, 10,000,000 quotes | 1621 | 297 |
+| the same, quotes by sym and time with `` `p#sym `` | 963 | 123 |
+| the same, 100 trades, ten times | 4250 | 199 |
+| `wj`, 100,000 trades, `sum` and `max` | 815 | 249 |
+| `select by 0D00:05 xbar time` | 132 | 96 |
+| `select by 0D00:00:01 xbar time` | 123 | 77 |
+| `select by sym` (100 groups) | 72 | 74 |
+| `select by` 2,000 groups | 123 | 89 |
+| `select by` 100,000 groups | 153 | 116 |
+
+* Moving windows take the list in blocks as long as the window and join the end of one block to the start of the next
+  ([windows.rs](../src/engine/windows.rs)), a few steps an item for any width.
+* `aj` takes the rows of a `` `p# `` key column from its index. In a later run on one table sorted by sym and time, with
+  and without the attribute: 126 against 219 ms for 1,000,000 trades, 247 against 1405 ms for 100 trades ten times.
+* Grouping looks up a key only where it differs from the row before, so sorted and parted columns cost less without any
+  special case. Aggregates stay on all threads past 512 groups, in pieces that grow with the number of groups.
+
 ## Function calls
 
 Measured 2026-11-29 on mains power: commit `f2577d0` and the change below, run back to back, **one run each**. A call

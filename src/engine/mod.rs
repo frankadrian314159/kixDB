@@ -19,6 +19,7 @@ mod shell;
 pub mod writes;
 pub mod tree;
 mod typed;
+mod windows;
 
 use crate::ast::Expr;
 use crate::error::{KError, KResult};

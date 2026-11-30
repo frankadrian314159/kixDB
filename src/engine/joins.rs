@@ -2,14 +2,17 @@
 //! - `ij` (inner join), `lj` (left join), `uj` (union join), `ej` (equi-join), `pj` (plus join)
 //! - `aj` / `aj0` (as-of join on symbol/entity keys + monotonic time column, binary-searched per entity!)
 //! - `wj` / `wj1` (window join aggregating quote windows `[lo; hi]` per trade row!)
-use crate::engine::ops::{first_rows, group_ids};
+use crate::engine::ops::{aggregate_rows, eval_unary_prim, first_rows, group_ids};
 use crate::engine::par;
+use crate::engine::qsql::AGGREGATES;
+use crate::engine::typed;
 use crate::error::{KError, KResult};
 use crate::sym::{intern, resolve, SymId};
 use crate::types::*;
-use foldhash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use rayon::prelude::*;
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Numbers for the rows of the key columns `left` and of `right` such that equal keys share one. The keys of `right` are
@@ -34,6 +37,30 @@ fn key_buckets(left: &[&ColVec], nleft: usize, right: &[&ColVec], nright: usize)
         buckets[id].push(r);
     }
     (buckets, probe)
+}
+
+/// How the times of two rows compare.
+type Order<'a> = dyn Fn(usize, usize) -> Ordering + Sync + 'a;
+
+/// Put each list of rows in order of time, keeping that of equal times.
+fn by_time(buckets: &mut [Vec<usize>], order: &Order) {
+    buckets.par_iter_mut().for_each(|rows| {
+        if !rows.windows(2).all(|w| order(w[0], w[1]) != Ordering::Greater) {
+            rows.sort_by(|&a, &b| order(a, b));
+        }
+    });
+}
+
+/// For each row of the left side, where the rows of a `` `p# `` column `r` with its key lie, if those are in order of
+/// time: the index of the column then does for the lists that `key_buckets` makes.
+fn parted_rows(l: &ColVec, r: &ColVec, order: &Order) -> Option<Vec<Range<usize>>> {
+    if l.type_num() != r.type_num() || matches!(l, ColVec::Enum(..)) || matches!(r, ColVec::Enum(..)) || r.attr() != Attr::Parted {
+        return None;
+    }
+    let runs = crate::index::runs(r, &l.key_bits()?)?;
+    let mut seen = HashSet::new();
+    let in_order = |run: &Range<usize>| run.clone().skip(1).all(|i| order(i - 1, i) != Ordering::Greater);
+    runs.iter().filter(|run| !run.is_empty() && seen.insert(run.start)).all(in_order).then_some(runs)
 }
 
 /// The row of `kt` with the key of each row of `keys` (`None` where it has none): one pass over the keys of `kt`,
@@ -593,40 +620,27 @@ pub fn asof_join(cols_k: &K, lhs: &K, rhs: &K, preserve_lhs_time: bool) -> KResu
     let l_time = &lf.vals[lf.col_idx(time_col).ok_or_else(|| KError::value(resolve(time_col)))?];
     let r_time = &rf.vals[rf.col_idx(time_col).ok_or_else(|| KError::value(resolve(time_col)))?];
 
-    // Partition RHS row indices by equality key (preserving RHS order; sort each bucket by time if not already sorted)
-    let (mut buckets, probe) = key_buckets(&l_eq, lf.nrows(), &r_eq, rf.nrows());
-    for rows in &mut buckets {
-        let sorted = rows.windows(2).all(|w| r_time.get_atom(w[0]).k_cmp(&r_time.get_atom(w[1])) != Ordering::Greater);
-        if !sorted {
-            rows.sort_by(|&a, &b| r_time.get_atom(a).k_cmp(&r_time.get_atom(b)));
-        }
+    let (order, from_left) = (typed::comparer(r_time, r_time), typed::comparer(r_time, l_time));
+    // the last of `len` rows, in order of time as `at` numbers them, that is not after the time of left row `r`
+    fn latest(len: usize, at: impl Fn(usize) -> usize, not_after: impl Fn(usize) -> bool) -> usize {
+        typed::partition(len, |m| not_after(at(m))).checked_sub(1).map_or(usize::MAX, at)
     }
-
+    let runs = match (l_eq.as_slice(), r_eq.as_slice()) {
+        (&[l], &[r]) => parted_rows(l, r, &*order),
+        _ => None,
+    };
     let nrows = lf.nrows();
-    let mut matched: Vec<usize> = Vec::with_capacity(nrows);
-    for (r, &id) in probe.iter().enumerate() {
-        let t_probe = l_time.get_atom(r);
-        if let Some(b) = buckets.get(id) {
-            // Binary search: last index `m` in `b` where `r_time[b[m]] <= t_probe`
-            let mut lo = 0usize;
-            let mut hi = b.len();
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if r_time.get_atom(b[mid]).k_cmp(&t_probe) != Ordering::Greater {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            if lo == 0 {
-                matched.push(usize::MAX);
-            } else {
-                matched.push(b[lo - 1]);
-            }
-        } else {
-            matched.push(usize::MAX);
+    let from_left = &*from_left;
+    let not_after = move |r: usize| move |row: usize| from_left(row, r) != Ordering::Greater;
+    let matched = match runs {
+        Some(runs) => par::tabulate(nrows, |r| latest(runs[r].len(), |m| runs[r].start + m, not_after(r))),
+        None => {
+            // the rows of each equality key, in order of time
+            let (mut buckets, probe) = key_buckets(&l_eq, nrows, &r_eq, rf.nrows());
+            by_time(&mut buckets, &*order);
+            par::tabulate(nrows, |r| buckets.get(probe[r]).map_or(usize::MAX, |b| latest(b.len(), |m| b[m], not_after(r))))
         }
-    }
+    };
 
     let mut out_cols = lf.cols.clone();
     let mut out_vals = lf.vals.clone();
@@ -768,67 +782,53 @@ pub fn window_join(
     }
     let r_time = &rf.vals[rf.col_idx(time_col).ok_or_else(|| KError::value(resolve(time_col)))?];
 
-    let (mut buckets, probe) = key_buckets(&l_eq, lf.nrows(), &r_eq, rf.nrows());
-    for rows in &mut buckets {
-        rows.sort_by(|&a, &b| r_time.get_atom(a).k_cmp(&r_time.get_atom(b)));
-    }
-
     let nrows = lf.nrows();
-    let mut agg_results: Vec<Vec<K>> = vec![Vec::with_capacity(nrows); aggs.len()];
+    let (mut buckets, probe) = key_buckets(&l_eq, nrows, &r_eq, rf.nrows());
+    by_time(&mut buckets, &*typed::comparer(r_time, r_time));
+    let (from_lo, from_hi) = (typed::comparer(r_time, &lo_vec), typed::comparer(r_time, &hi_vec));
 
-    for (r, &id) in probe.iter().enumerate() {
-        let lo_t = lo_vec.get_atom(r);
-        let hi_t = hi_vec.get_atom(r);
-        let win_rows: Vec<usize> = if let Some(b) = buckets.get(id) {
-            // First index `s` where `time >= lo_t`
-            let mut l0 = 0usize;
-            let mut h0 = b.len();
-            while l0 < h0 {
-                let m = l0 + (h0 - l0) / 2;
-                if r_time.get_atom(b[m]).k_cmp(&lo_t) == Ordering::Less {
-                    l0 = m + 1;
-                } else {
-                    h0 = m;
-                }
-            }
-            // In `wj` (`prevailing = true`), if no quote is right at `lo_t` and `l0 > 0`, include `l0 - 1`!
-            let start = if prevailing {
-                if l0 < b.len() && r_time.get_atom(b[l0]).k_cmp(&lo_t) == Ordering::Equal {
-                    l0
-                } else {
-                    l0.saturating_sub(1)
-                }
-            } else {
-                l0
-            };
-            // Last index `< e` where `time <= hi_t`
-            let mut l1 = 0usize;
-            let mut h1 = b.len();
-            while l1 < h1 {
-                let m = l1 + (h1 - l1) / 2;
-                if r_time.get_atom(b[m]).k_cmp(&hi_t) != Ordering::Greater {
-                    l1 = m + 1;
-                } else {
-                    h1 = m;
-                }
-            }
-            if start < l1 {
-                b[start..l1].to_vec()
-            } else if prevailing && l0 > 0 && l1 == l0 {
-                vec![b[l0 - 1]]
-            } else {
-                vec![]
-            }
+    // the quotes of each row's window
+    let windows: Vec<&[usize]> = par::tabulate(nrows, |r| {
+        let Some(b) = buckets.get(probe[r]) else { return &[][..] };
+        // the first quote at or after `lo`, and the first after `hi`
+        let first = typed::partition(b.len(), |m| from_lo(b[m], r) == Ordering::Less);
+        let end = typed::partition(b.len(), |m| from_hi(b[m], r) != Ordering::Greater);
+        // (`wj` takes the quote before `lo` too, if none is right at `lo`)
+        let at_lo = first < b.len() && from_lo(b[first], r) == Ordering::Equal;
+        let start = if prevailing && !at_lo { first.saturating_sub(1) } else { first };
+        if start < end {
+            &b[start..end]
+        } else if prevailing && first > 0 && end == first {
+            &b[first - 1..first]
         } else {
-            vec![]
-        };
-
-        for (ai, (func, _csym, ci)) in aggs.iter().enumerate() {
-            let slice = K::Vector(rf.vals[*ci].gather(&win_rows));
-            let val = apply_fn(func, &[slice])?;
-            agg_results[ai].push(val);
+            &[]
         }
-    }
+    });
+
+    // built-in aggregates are applied to the windows on all threads, other functions row by row
+    let verb = |func: &Func| match func {
+        Func::Prim(name) => Some(resolve(*name)).filter(|name| AGGREGATES.contains(name)),
+        _ => None,
+    };
+    let agg_results: Vec<Vec<K>> = if aggs.iter().all(|(func, ..)| verb(func).is_some()) {
+        let column = |(func, _, ci): &(Func, SymId, usize)| {
+            let (verb, values) = (verb(func).unwrap(), &rf.vals[*ci]);
+            let one = |r: usize| match windows[r] {
+                [] => eval_unary_prim(verb, &K::Vector(values.gather(&[]))),
+                rows => aggregate_rows(verb, values, rows),
+            };
+            par::tabulate(nrows, one).into_iter().collect::<KResult<Vec<K>>>()
+        };
+        aggs.iter().map(column).collect::<KResult<_>>()?
+    } else {
+        let mut results: Vec<Vec<K>> = vec![Vec::with_capacity(nrows); aggs.len()];
+        for rows in &windows {
+            for ((func, _, ci), column) in aggs.iter().zip(&mut results) {
+                column.push(apply_fn(func, &[K::Vector(rf.vals[*ci].gather(rows))])?);
+            }
+        }
+        results
+    };
 
     let mut out_cols = lf.cols;
     let mut out_vals = lf.vals;

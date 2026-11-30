@@ -412,6 +412,15 @@ pub fn sorted_eq_range(cv: &ColVec, needle: &K) -> Range<usize> {
     }
 }
 
+/// For each of `wanted` (values as `key_bits` gives them), where the rows of the `` `p# `` column `cv` that hold it
+/// lie: nowhere for one that `cv` does not hold. `None` for a column without such an index.
+pub fn runs(cv: &ColVec, wanted: &[u64]) -> Option<Vec<Range<usize>>> {
+    match &*get_or_build_index(cv)? {
+        AttrIndex::PartedBits(m) => Some(crate::engine::par::map(wanted, |bits| m.get(bits).cloned().unwrap_or(0..0))),
+        _ => None,
+    }
+}
+
 /// Whether `find_first` can look `hay` up: it has an attribute, other than `s#` on a general list, whose order compares
 /// numbers of unlike types by value where a search without it tells them apart.
 pub fn finds(hay: &ColVec) -> bool {

@@ -3,8 +3,111 @@
 use crate::bools::Bools;
 use crate::engine::ops::zip;
 use crate::engine::par;
+use crate::sym::SymId;
 use crate::types::*;
+use std::cmp::Ordering;
+use std::iter;
 use std::sync::Arc;
+
+/// How item `i` of `a` and item `j` of `b` compare, as `k_cmp` compares them; two lists of one fixed-width type are read
+/// where they are.
+pub fn comparer<'a>(a: &'a ColVec, b: &'a ColVec) -> Box<dyn Fn(usize, usize) -> Ordering + Sync + 'a> {
+    // (a NaN, which is unlike itself, comes before every number)
+    #[allow(clippy::eq_op)]
+    fn order<T: PartialOrd>(x: &T, y: &T) -> Ordering {
+        x.partial_cmp(y).unwrap_or_else(|| (y != y).cmp(&(x != x)))
+    }
+    macro_rules! of_one_type {
+        ($($variant:ident),*) => {
+            match (a, b) {
+                $((ColVec::$variant(_, x), ColVec::$variant(_, y)) => Box::new(move |i, j| order(&x[i], &y[j])),)*
+                _ => Box::new(move |i, j| a.get_atom(i).k_cmp(&b.get_atom(j))),
+            }
+        };
+    }
+    of_one_type!(Guid, Byte, Short, Int, Long, Real, Float, Char, Sym, Timestamp, Month, Date, Datetime, Timespan, Minute, Second, Time)
+}
+
+/// The first of `0..n` for which `before` does not hold, where it holds for all before that one and none after.
+pub fn partition(n: usize, before: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, n);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if before(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// What a verb that reads along a list makes of it.
+#[derive(Clone, Copy)]
+pub enum Along {
+    Fills,
+    Mins,
+    Maxs,
+    Prev,
+    Next,
+}
+
+fn along_items<T: Copy + PartialOrd>(items: &[T], null: T, is_null: impl Fn(&T) -> bool, how: Along) -> Vec<T> {
+    match how {
+        Along::Prev => iter::once(null).chain(items[..items.len() - 1].iter().copied()).collect(),
+        Along::Next => items[1..].iter().copied().chain([null]).collect(),
+        // the item held so far: the last, least or greatest that is not null
+        _ => {
+            let mut held: Option<T> = None;
+            let step = |x: &T| {
+                let taken = match (&held, how) {
+                    (Some(held), Along::Mins) => x < held,
+                    (Some(held), Along::Maxs) => x > held,
+                    _ => true,
+                };
+                if taken && !is_null(x) {
+                    held = Some(*x);
+                }
+                held.unwrap_or(null)
+            };
+            items.iter().map(step).collect()
+        }
+    }
+}
+
+/// `how` for a list of one fixed-width type; `None` for other lists, and for an empty one.
+pub fn along(c: &ColVec, how: Along) -> Option<ColVec> {
+    if c.is_empty() {
+        return None;
+    }
+    macro_rules! of {
+        ($($variant:ident: $null:expr, $test:expr;)*) => {
+            Some(match c {
+                $(ColVec::$variant(_, v) => ColVec::$variant(Attr::None, Arc::new(along_items(v, $null, $test, how))),)*
+                _ => return None,
+            })
+        };
+    }
+    of! {
+        Byte: 0, |_: &u8| false;
+        Char: NULL_CHAR, |x: &u8| *x == NULL_CHAR;
+        Guid: NULL_GUID, |x| *x == NULL_GUID;
+        Short: NULL_SHORT, |x| *x == NULL_SHORT;
+        Int: NULL_INT, |x| *x == NULL_INT;
+        Month: NULL_INT, |x| *x == NULL_INT;
+        Date: NULL_INT, |x| *x == NULL_INT;
+        Minute: NULL_INT, |x| *x == NULL_INT;
+        Second: NULL_INT, |x| *x == NULL_INT;
+        Time: NULL_INT, |x| *x == NULL_INT;
+        Long: NULL_LONG, |x| *x == NULL_LONG;
+        Timestamp: NULL_LONG, |x| *x == NULL_LONG;
+        Timespan: NULL_LONG, |x| *x == NULL_LONG;
+        Real: f32::NAN, |x: &f32| x.is_nan();
+        Float: f64::NAN, |x: &f64| x.is_nan();
+        Datetime: f64::NAN, |x: &f64| x.is_nan();
+        Sym: SymId::EMPTY, |x: &SymId| x.is_null();
+    }
+}
 
 fn long(v: Vec<i64>) -> K {
     K::Vector(ColVec::Long(Attr::None, Arc::new(v)))
