@@ -143,11 +143,11 @@ impl FileStorage {
                 mem = MemStorage { hs: p.hs, entries: p.entries, snapshot: p.snapshot };
             }
             if let Some(snap) = &mem.snapshot {
-                s.replace(SNAP, &frame(snap)).map_err(io)?;
+                s.replace(SNAP, &frame(snap)).and_then(|_| s.sync_name(SNAP)).map_err(io)?;
             }
             s.hs = mem.hs;
             s.rewrite_log(&mem.entries).map_err(io)?;
-            s.replace(OLD, MOVED).map_err(io)?;
+            s.replace(OLD, MOVED).and_then(|_| s.sync_name(OLD)).map_err(io)?;
             (s.loaded, s.snapshot) = (mem.entries, mem.snapshot);
             return Ok(s);
         }
@@ -207,6 +207,18 @@ impl FileStorage {
         fs::rename(&tmp, self.dir.join(name))
     }
 
+    /// Put on the disk that `name` is the file just renamed to it: without this a power cut can bring the old file back,
+    /// and what was added to the new one is lost. (Windows flushes the name with the file, Unix with the directory.)
+    fn sync_name(&self, name: &str) -> std::io::Result<()> {
+        if self.sync {
+            OpenOptions::new().write(true).open(self.dir.join(name))?.sync_all()?;
+            if cfg!(unix) {
+                File::open(&self.dir)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     fn open_log(&self) -> std::io::Result<File> {
         OpenOptions::new().write(true).open(self.dir.join(LOG))
     }
@@ -222,7 +234,8 @@ impl FileStorage {
         self.log = Some(self.open_log()?);
         self.len = bytes.len() as u64;
         self.pending.clear();
-        Ok(())
+        // (last, so that the log stays open for writing if this fails)
+        self.sync_name(LOG)
     }
 
     /// Put the records not yet written after the sound ones, dropping anything else there.
@@ -269,7 +282,8 @@ impl Storage for FileStorage {
     fn save_snapshot(&mut self, snap: &Snapshot, remaining_entries: &[Entry]) {
         self.snapshot = Some(snap.clone());
         // the snapshot first: until the log is cut it still holds what the snapshot stands for
-        if let Err(e) = self.replace(SNAP, &frame(snap)).and_then(|_| self.rewrite_log(remaining_entries)) {
+        let saved = self.replace(SNAP, &frame(snap)).and_then(|_| self.sync_name(SNAP));
+        if let Err(e) = saved.and_then(|_| self.rewrite_log(remaining_entries)) {
             eprintln!("raft: saving the snapshot in {} failed: {e}", self.dir.display());
         }
     }

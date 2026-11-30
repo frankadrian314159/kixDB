@@ -209,10 +209,11 @@ impl Inner {
         out.extend_from_slice(&STATE_MAGIC);
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&payload);
-        let tmp = path.with_extension("state.tmp");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        // (forced to disk, so written only when it has changed)
+        if std::fs::read(path).is_ok_and(|held| held == out) {
+            return Ok(());
+        }
+        Ok(kixdb::mmap::write_file_replacing(path, &out, true)?)
     }
 }
 

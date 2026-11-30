@@ -62,7 +62,9 @@ starts runs [shell commands](ipc.md#shell-commands) only with `--allow-shell`; a
 
 * **Navigation:** namespaces, filter, tables, views, functions, dictionaries and variables.
 * **Datasheet:** scrollable grid with a row limit, q filter and column sorting; editing, adding and deleting rows of
-  keyed tables.
+  keyed tables. A partitioned table is read a partition at a time, with no filter only until the row limit is reached
+  (a filter is tried on every partition, to count the matching rows); it is sorted only where all matching rows fit the
+  limit.
 * **Meta / design:** column types, keys, attributes and a script of the table.
 * **Query pad:** `Ctrl+Enter` or `F5` runs the selection or the whole pad in the background; result grids, console
   output and plan view.

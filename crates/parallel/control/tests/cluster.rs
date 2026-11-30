@@ -504,6 +504,17 @@ fn state_file_picks_the_cluster_up_again() {
     s.eval("`t insert (`f`a; 6 7)").unwrap();
     assert_eq!(s.eval("exec v from t").unwrap().to_string(), "1 2 3 4 5 6 7");
     assert_eq!(s.eval("v").unwrap(), K::Long(28));
+    // the file is written, and forced to disk, only when what it holds changes
+    let written = || std::fs::metadata(&state).unwrap().modified().unwrap();
+    s.eval("limit: 10").unwrap();
+    let before = written();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    s.eval("1 + 1").unwrap();
+    assert!(s.eval("nothing + 1").is_err());
+    assert_eq!(written(), before);
+    s.eval("limit: 11").unwrap();
+    assert!(written() > before);
+    s.eval("limit: 10").unwrap();
     drop(s);
     drop(cluster);
 
