@@ -1,7 +1,7 @@
 //! The commonest verbs of two numbers (and `neg` and `not` of one) worked out at once: loops of q spend their time on
 //! them, and the general way asks about every kind of value before it gets to them. Each gives what that way gives, and
 //! `None` for what it leaves to it.
-use crate::engine::ops::div_mod;
+use crate::engine::ops::divided;
 use crate::types::*;
 
 /// A verb that has a short way for two numbers. Compiled code finds which when it is compiled.
@@ -59,7 +59,7 @@ fn real(verb: Verb, a: f64, b: f64) -> Option<K> {
 }
 
 /// `x verb y` of two longs or floats.
-#[inline]
+#[inline(always)]
 pub(crate) fn apply(verb: Verb, x: &K, y: &K) -> Option<K> {
     Some(match (x, y) {
         (&K::Long(a), &K::Long(b)) => {
@@ -78,7 +78,7 @@ pub(crate) fn apply(verb: Verb, x: &K, y: &K) -> Option<K> {
                 Verb::AtLeast => K::Bool(a >= b),
                 Verb::Min => K::Long(a.min(b)),
                 Verb::Max => K::Long(a.max(b)),
-                Verb::Div | Verb::Mod => return div_mod(x, y, matches!(verb, Verb::Div)).ok(),
+                Verb::Div | Verb::Mod => K::Long(divided(a, b, matches!(verb, Verb::Div))),
             }
         }
         (&K::Float(a), &K::Float(b)) => real(verb, a, b)?,

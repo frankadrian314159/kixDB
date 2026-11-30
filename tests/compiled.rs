@@ -65,6 +65,28 @@ fn what_the_compiler_must_keep_is_kept() {
 }
 
 #[test]
+fn calls_between_functions_do_what_they_did() {
+    let cases = [
+        // recursion, also too deep
+        "{fib x} 12", "{euclid[x;360]} 84", "{down x} 100", "{down x} 5000", "{down x} 100",
+        // arguments left out, `::` and too many or too few of them
+        "{two[x;::]} 1", "{two[;x] 2} 1", "{two[x] 2} 1", "{two[x;x;x]} 1", "{none[]} 1", "{none x} 1", "{one ::} 1", "{one[]} 1",
+        // arguments that are locals, assigned or used more than once
+        "{two[x;x]} 1 2 3", "{[a] two[a; a:a+1]} 1", "{[a] r:two[a;a]; a,:9; (r;a)} 1 2", "{two[two[x;1]; two[2;x]]} 0",
+        "{[c] if[c; k:1]; two[k;k]} 0b",
+        // callees elsewhere, redefined as they run, or not functions
+        "{(.ns.g x; g)} 0", "{(swap x; swap x)} 1", "{v x} 1", "{two:{x}; two x} 5", "{missing x} 1",
+        // comparisons that are not of two longs, and signals from callees
+        "{$[x<y; 1; 2]}[1.5; 2.5]", "{$[x<y; 1; 2]}[1 2; 3]", "{if[x<y; :1]; 0}[0N; 1]", "{while[x>0.5; x%:2]; x} 8",
+        "{one `a+x} 1", "{two[x; bad x]} 1", "{@[bad; x; {x}]} 1",
+    ];
+    let setup = "g: 10; h: 20; v: 1 2 3\nfib: {$[x<2; x; fib[x-1]+fib x-2]}\neuclid: {[a;b] $[b=0; a; euclid[b; a mod b]]}\n\
+        down: {$[x=0; 0; down x-1]}\ntwo: {[a;b] (a;b)}\nnone: {[] 7}\none: {x}\nbad: {x+`a}\nswap: {swap::{x*100}; x+1}\n\
+        \\d .ns\nk: 3\ng: {k+x}\n\\d .";
+    agree(setup, &cases.map(String::from));
+}
+
+#[test]
 fn large_lists_of_floats_are_still_gone_through_once() {
     let cases = [
         "{[x;y] sum (x*y)+x-y}[f; f]", "{[x] r: x*2*x+1; (sum r; type r)} f", "{[x;k] sum x+x*k+x} [f; 3]", "{[x] x:x+x*x; sum x} f",
@@ -165,7 +187,7 @@ fn a_function_shows_its_instructions() {
     let mut c = session(false);
     c.eval("f: {[n] s:0; i:0; while[i<n; s+:i*i; i+:1]; s}").unwrap();
     let listing = c.eval(".kix.code f").unwrap().to_string();
-    for part in ["r0 n, r1 s, r2 i", "Some(Multiply)", "Some(Less)", "Loop", "Return { value: Reg(1) }"] {
+    for part in ["r0 n, r1 s, r2 i", "Some(Multiply)", "Unless { verb: Less", "Loop", "Return { value: Reg(1) }"] {
         assert!(listing.contains(part), "{part} in {listing}");
     }
     assert!(!listing.contains("Interpret"), "{listing}");

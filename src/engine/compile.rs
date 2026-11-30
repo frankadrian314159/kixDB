@@ -54,11 +54,15 @@ pub(crate) enum Op {
     /// A list of the values, which are given first item first.
     List { to: Reg, items: Vec<Operand> },
     Call { to: Reg, function: Operand, args: Vec<Option<Operand>> },
+    /// A call of the function that a global holds, which is read when the arguments have been.
+    CallGlobal { to: Reg, name: SymId, full: SymId, args: Vec<Option<Operand>> },
     /// A function that the text writes; `handed` makes it where another namespace is current.
     Lambda { to: Reg, constant: usize, handed: usize },
     Adverb { to: Reg, kind: AdverbKind, function: Operand },
     Jump { to: usize },
     JumpUnless { test: Operand, to: usize },
+    /// Jump unless `x name y`, a comparison, holds.
+    Unless { verb: Verb, name: &'static str, x: Operand, y: Operand, to: usize },
     /// Go back to the start of a loop, unless the request has been cancelled.
     Loop { to: usize },
     /// The rounds that `do` is to make.
@@ -124,7 +128,8 @@ struct Compiler {
     code: Code,
     /// For each local, whether it is set however the code gets here.
     set: Vec<bool>,
-    /// The next free temporary.
+    /// The next free temporary. Temporaries are taken and given back as a stack is: an instruction that has read the
+    /// ones above a mark may write its result at the mark.
     next: Reg,
 }
 
@@ -138,7 +143,7 @@ impl Compiler {
     fn land(&mut self, from: usize) {
         let here = self.code.ops.len();
         match &mut self.code.ops[from] {
-            Op::Jump { to } | Op::JumpUnless { to, .. } | Op::Round { end: to, .. } => *to = here,
+            Op::Jump { to } | Op::JumpUnless { to, .. } | Op::Unless { to, .. } | Op::Round { end: to, .. } => *to = here,
             _ => unreachable!("only jumps land"),
         }
     }
@@ -147,6 +152,12 @@ impl Compiler {
         self.next += 1;
         self.code.registers = self.code.registers.max(self.next);
         self.next - 1
+    }
+
+    /// As `result`, for an instruction that reads the temporaries from `mark` up, which are then free.
+    fn result_at(&mut self, mark: Reg, op: impl FnOnce(Reg) -> Op) -> Operand {
+        self.next = mark;
+        self.result(op)
     }
 
     /// Emit the instruction that `op` makes for a new temporary, which holds its result.
@@ -186,20 +197,53 @@ impl Compiler {
         }
     }
 
-    fn read(&mut self, name: SymId) -> Operand {
-        if let Some(r) = self.local(name) {
-            return match self.set[r] {
-                true => Operand::Reg(r),
-                false => self.result(|to| Op::Load { to, name }),
-            };
-        }
+    /// The name in the function's namespace of the global that `name` means, if it can only mean a global.
+    fn global(&self, name: SymId) -> Option<SymId> {
         let text = resolve(name);
-        if names_builtin(name) || text.starts_with(['.', ':']) {
-            return self.result(|to| Op::Load { to, name });
+        if self.local(name).is_some() || names_builtin(name) || text.starts_with(['.', ':']) {
+            return None;
         }
         let namespace = &self.code.namespace;
-        let full = if namespace.is_empty() { name } else { intern(&format!("{namespace}.{text}")) };
-        self.result(|to| Op::Global { to, name, full })
+        Some(if namespace.is_empty() { name } else { intern(&format!("{namespace}.{text}")) })
+    }
+
+    fn read(&mut self, name: SymId) -> Operand {
+        match (self.local(name), self.global(name)) {
+            (Some(r), _) if self.set[r] => Operand::Reg(r),
+            (_, Some(full)) => self.result(|to| Op::Global { to, name, full }),
+            _ => self.result(|to| Op::Load { to, name }),
+        }
+    }
+
+    /// A call of `target` with the arguments, which have been evaluated into the temporaries from `mark` up.
+    fn call(&mut self, mark: Reg, target: &Expr, args: Vec<Option<Operand>>) -> Operand {
+        if let Expr::Var(name) = target {
+            if let Some(full) = self.global(*name) {
+                return self.result_at(mark, |to| Op::CallGlobal { to, name: *name, full, args });
+            }
+        }
+        let function = self.value(target);
+        self.result_at(mark, |to| Op::Call { to, function, args })
+    }
+
+    /// The instructions that jump unless `cond` holds: where the jump is, to be landed.
+    fn unless(&mut self, cond: &Expr) -> usize {
+        use Verb::{AtLeast, AtMost, Differ, Equal, Less, More};
+        let mark = self.next;
+        // a comparison jumps by itself
+        if let Expr::Binary { op, lhs, rhs } = cond {
+            let name = resolve(*op);
+            if let Some(verb @ (Equal | Differ | Less | AtMost | More | AtLeast)) = atoms::verb(name) {
+                let y = self.value(rhs);
+                let y = self.keep(y, &[lhs]);
+                let x = self.value(lhs);
+                self.next = mark;
+                return self.emit(Op::Unless { verb, name, x, y, to: 0 });
+            }
+        }
+        let test = self.value(cond);
+        self.next = mark;
+        self.emit(Op::JumpUnless { test, to: 0 })
     }
 
     /// An expression whose value nothing wants.
@@ -223,11 +267,13 @@ impl Compiler {
             Expr::Var(name) => self.read(*name),
             Expr::Assign { name, global, op, val } => self.assign(*name, *global, *op, val),
             Expr::IndexAssign { name, indices, op, val } => {
+                let mark = self.next;
                 let value = self.value(val);
                 let given: Vec<&Expr> = indices.iter().flatten().collect();
                 let value = self.keep(value, &given);
                 let indices = self.arguments(indices, None);
                 self.emit(Op::IndexAssign { name: *name, indices, verb: *op, from: value });
+                self.next = mark;
                 self.constant(K::Null)
             }
             Expr::Binary { .. } => self.binary(e, false),
@@ -236,16 +282,18 @@ impl Compiler {
                 if matches!(resolve(*op), "cols" | "count" | "meta") && matches!(&**arg, Expr::Var(s) if self.local(*s).is_none()) {
                     return self.handed(e);
                 }
+                let mark = self.next;
                 let x = self.value(arg);
-                self.result(|to| Op::Unary { to, name: *op, x })
+                self.result_at(mark, |to| Op::Unary { to, name: *op, x })
             }
             Expr::List(items) => {
+                let mark = self.next;
                 let mut values = vec![Operand::Const(0); items.len()];
                 for (i, item) in items.iter().enumerate().rev() {
                     let value = self.value(item);
                     values[i] = self.keep(value, &items[..i].iter().collect::<Vec<_>>());
                 }
-                self.result(|to| Op::List { to, items: values })
+                self.result_at(mark, |to| Op::List { to, items: values })
             }
             Expr::Apply { target, args } => {
                 let special = match &**target {
@@ -262,22 +310,23 @@ impl Compiler {
                 if special {
                     return self.handed(e);
                 }
+                let mark = self.next;
                 let args = self.arguments(args, Some(target));
-                let function = self.value(target);
-                self.result(|to| Op::Call { to, function, args })
+                self.call(mark, target, args)
             }
             Expr::Juxt { func, arg } => {
                 if matches!(&**func, Expr::Var(f) if resolve(*f).starts_with(".Q.")) {
                     return self.handed(e);
                 }
+                let mark = self.next;
                 let argument = self.value(arg);
                 let argument = self.keep(argument, &[func]);
-                let function = self.value(func);
-                self.result(|to| Op::Call { to, function, args: vec![Some(argument)] })
+                self.call(mark, func, vec![Some(argument)])
             }
             Expr::Adverb { kind, func } => {
+                let mark = self.next;
                 let function = self.value(func);
-                self.result(|to| Op::Adverb { to, kind: *kind, function })
+                self.result_at(mark, |to| Op::Adverb { to, kind: *kind, function })
             }
             Expr::Lambda { params, implicit, body, source } => {
                 let lambda = Lambda {
@@ -294,8 +343,7 @@ impl Compiler {
             }
             Expr::Cond(parts) => self.cond(parts),
             Expr::If { cond, body } => {
-                let test = self.value(cond);
-                let past = self.emit(Op::JumpUnless { test, to: 0 });
+                let past = self.unless(cond);
                 let before = self.set.clone();
                 body.iter().for_each(|s| self.statement(s));
                 self.set = before;
@@ -304,8 +352,7 @@ impl Compiler {
             }
             Expr::While { cond, body } => {
                 let start = self.code.ops.len();
-                let test = self.value(cond);
-                let past = self.emit(Op::JumpUnless { test, to: 0 });
+                let past = self.unless(cond);
                 let before = self.set.clone();
                 body.iter().for_each(|s| self.statement(s));
                 self.set = before;
@@ -314,7 +361,9 @@ impl Compiler {
                 self.constant(K::Null)
             }
             Expr::Do { count, body } => {
+                let mark = self.next;
                 let from = self.value(count);
+                self.next = mark;
                 let counter = self.temporary();
                 self.emit(Op::Rounds { to: counter, from });
                 let start = self.emit(Op::Round { counter, end: 0 });
@@ -326,13 +375,17 @@ impl Compiler {
                 self.constant(K::Null)
             }
             Expr::Return(inner) => {
+                let mark = self.next;
                 let value = self.value(inner);
                 self.emit(Op::Return { value });
+                self.next = mark;
                 self.constant(K::Null)
             }
             Expr::Signal(inner) => {
+                let mark = self.next;
                 let value = self.value(inner);
                 self.emit(Op::Signal { value });
+                self.next = mark;
                 self.constant(K::Null)
             }
             Expr::Field(..) | Expr::TableLit { .. } | Expr::Query(_) | Expr::SysCmd { .. } | Expr::Compose(..) => self.handed(e),
@@ -365,30 +418,34 @@ impl Compiler {
             Expr::Binary { op, .. } if arithmetic && fuse::op(resolve(*op)).is_some() => c.binary(e, true),
             _ => c.value(e),
         };
+        let mark = self.next;
         let y = argument(self, rhs);
         let y = self.keep(y, &[lhs]);
         let x = argument(self, lhs);
-        self.result(|to| Op::Binary { to, verb: atoms::verb(name), name, x, y, later })
+        self.result_at(mark, |to| Op::Binary { to, verb: atoms::verb(name), name, x, y, later })
     }
 
     fn assign(&mut self, name: SymId, global: bool, op: Option<SymId>, val: &Expr) -> Operand {
+        let mark = self.next;
         let from = self.value(val);
         if let Some(to) = self.local(name).filter(|_| !global) {
             match op.map(resolve) {
                 None => {
                     self.emit(Op::Move { to, from });
+                    self.next = mark;
                     self.set[to] = true;
                     return Operand::Reg(to);
                 }
                 // a local that is set changes where it is (`,` has rules of its own)
                 Some(verb) if verb != "," && self.set[to] => {
                     self.emit(Op::Binary { to, verb: atoms::verb(verb), name: verb, x: Operand::Reg(to), y: from, later: false });
+                    self.next = mark;
                     return Operand::Reg(to);
                 }
                 Some(_) => {}
             }
         }
-        self.result(|to| Op::Assign { to, name, global, verb: op, from })
+        self.result_at(mark, |to| Op::Assign { to, name, global, verb: op, from })
     }
 
     fn cond(&mut self, parts: &[Expr]) -> Operand {
@@ -396,11 +453,11 @@ impl Compiler {
         let (mut ends, mut set_by_all): (Vec<usize>, Option<Vec<bool>>) = (vec![], None);
         let mut i = 0;
         while i + 1 < parts.len() {
-            let test = self.value(&parts[i]);
-            let next = self.emit(Op::JumpUnless { test, to: 0 });
+            let next = self.unless(&parts[i]);
             let before = self.set.clone();
             let from = self.value(&parts[i + 1]);
             self.emit(Op::Move { to, from });
+            self.next = to + 1;
             ends.push(self.emit(Op::Jump { to: 0 }));
             let after = std::mem::replace(&mut self.set, before);
             set_by_all = Some(set_by_all.map_or_else(|| after.clone(), |all| all.iter().zip(&after).map(|(a, b)| *a && *b).collect()));
@@ -410,6 +467,7 @@ impl Compiler {
         if let Some(last) = parts.last() {
             let from = self.value(last);
             self.emit(Op::Move { to, from });
+            self.next = to + 1;
         }
         ends.into_iter().for_each(|end| self.land(end));
         if let Some(all) = set_by_all {

@@ -1,6 +1,6 @@
 # Bytecode for q functions
 
-**Status: stages 1 and 2 are built; stages 3 and 4 are not** (see [Stages](#stages)).
+**Status: stages 1 to 3 are built; stage 4 is not** (see [Stages](#stages)).
 
 ## Aim
 
@@ -41,20 +41,19 @@ q text ── parser ──> Expr tree ──┬──> tree walker: top-level s
 ```
 
 ```
-r0 n   r1 s   r2 i   r3, r4 temporaries    k0 = 0   k1 = 0   k2 = 1
+r0 n   r1 s   r2 i   r3 temporary    k0 = 0   k1 = 0   k2 = 1
 
 0   move         r1 <- k0                  s:0
 1   move         r2 <- k1                  i:0
-2   less         r3 <- r2, r0              i<n
-3   jump_unless  r3, 8
-4   multiply     r4 <- r2, r2              i*i
-5   add          r1 <- r1, r4              s+:
-6   add          r2 <- r2, k2              i+:1
-7   loop         2                         also looks for a cancelled request
-8   return       r1
+2   unless       r2 < r0, 7                i<n, or leave the loop
+3   multiply     r3 <- r2, r2              i*i
+4   add          r1 <- r1, r3              s+:
+5   add          r2 <- r2, k2              i+:1
+6   loop         2                         also looks for a cancelled request
+7   return       r1
 ```
 
-An iteration is 6 instructions. The walker visits 9 tree nodes, finding each local by hashing its name and each
+An iteration is 5 instructions. The walker visits 9 tree nodes, finding each local by hashing its name and each
 operator by comparing strings. Operands are read where they are, so nothing is copied to add two numbers. A temporary
 that an instruction reads is emptied by it, so that no list is held onto, which would make the next change to it copy
 it.
@@ -66,23 +65,25 @@ fib:{$[x<2; x; fib[x-1]+fib x-2]}
 ```
 
 ```
-0   less         r2 <- r0, k0
-1   jump_unless  r2, 4
-2   move         r1 <- r0
-3   jump         12
-4   subtract     r3 <- r0, k1              x-2: the right side first, as q does
-5   global       r4 <- fib
-6   call         r5 <- r4 (r3)
-7   subtract     r6 <- r0, k2              x-1
-8   global       r7 <- fib
-9   call         r8 <- r7 (r6)
-10  add          r9 <- r8, r5
-11  move         r1 <- r9
-12  return       r1
+r0 x   r1, r2, r3 temporaries    k0 = 2   k1 = 2   k2 = 1
+
+0   unless       r0 < k0, 3
+1   move         r1 <- r0
+2   jump         9
+3   subtract     r2 <- r0, k1              x-2: the right side first, as q does
+4   call_global  r2 <- fib (r2)
+5   subtract     r3 <- r0, k2              x-1
+6   call_global  r3 <- fib (r3)
+7   add          r2 <- r3, r2
+8   move         r1 <- r2
+9   return       r1
 ```
 
-A call still goes the way the walker's calls go (making a list of its arguments, among other things); making it cheaper
-is stage 3.
+When a compiled function calls another with just the arguments it takes, they go straight from the caller's registers to
+the callee's, in a frame that an earlier call at that depth used: once warm, such a call of numbers allocates nothing. A
+temporary's register is used again as soon as it is free, so that frames stay small. A call of a global reads the function
+where it is rather than copying it into a register first. Other calls (projections, calls with gaps, primitives,
+adverbs) go the way the walker's calls go.
 
 ### A local that may not be set
 
@@ -120,7 +121,12 @@ Each stage ends with the tests passing, a measurement and a decision whether to 
 | --- | --- | --- | --- |
 | 1 | Locals behind one interface; the switch | the corpus is no slower | Narrowly missed: the walker takes 2% to 4% more instructions |
 | 2 | Compiler and machine | `sumsq`, `collatz` and `newton` are at least twice as fast | Met: 5.9, 3.2 and 3.4 times ([results](benchmark-results.md)) |
-| 3 | Calls between compiled functions that allocate nothing | `fib` and `gcds` are at least twice as fast | not built |
+| 3 | Calls between compiled functions that allocate nothing | `fib` and `gcds` are at least twice as fast | Partly met: `gcds` 2.0 times, `fib` 1.7 ([results](benchmark-results.md#cheaper-calls)) |
 | 4 | Indexed assignment in place on registers, and indexing | `sieve`, `isort` and `dictionary` gain | not built |
+
+What is left of the cost of a call is spread over setting up and emptying the frame, the engine's list of running
+functions and its limit on nesting, looking the function up, and each call of q being a call of Rust. Going much further
+would mean one stack of registers for all calls and calls made within the machine's own loop, which changes how the
+machine is built.
 
 Instructions that specialize on the types they see, and a native compiler, would be later decisions.

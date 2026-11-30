@@ -29,6 +29,7 @@ mod windows;
 use crate::ast::Expr;
 pub(crate) use compile::Compiled;
 pub(crate) use frame::Frame;
+use frame::Frames;
 use crate::error::{KError, KResult};
 use crate::parser::{is_unary_keyword, names_builtin, parse_script};
 use crate::persist::{LogOp, Persist, Replicator};
@@ -361,9 +362,7 @@ pub enum Write {
 pub struct Engine<'a> {
     pub ws: &'a mut Workspace,
     pub session: &'a mut SessionState,
-    pub(crate) locals: Vec<Frame>,
-    /// Emptied frames of calls that have ended, for later calls to use.
-    spare: Vec<Frame>,
+    pub(crate) locals: Frames,
     table_scopes: Vec<TableScope>,
     /// The lambdas being called, innermost last.
     running: Vec<Arc<Lambda>>,
@@ -399,8 +398,7 @@ impl<'a> Engine<'a> {
         Self {
             ws,
             session,
-            locals: Vec::new(),
-            spare: Vec::new(),
+            locals: Frames::default(),
             table_scopes: Vec::new(),
             running: Vec::new(),
             backtrace: Vec::new(),
@@ -1744,6 +1742,12 @@ impl<'a> Engine<'a> {
     }
 
     pub fn apply_func(&mut self, func: &Func, concrete: &[K]) -> KResult<K> {
+        // (a function given just what it takes needs no list of what is given and what is left out)
+        if let Func::Lambda(lam) = func {
+            if !concrete.is_empty() && concrete.len() == lam.params.len() && (concrete.len() == 1 || !concrete.contains(&K::Null)) {
+                return self.invoke(lam.clone(), |engine| engine.call_with(lam, concrete));
+            }
+        }
         let opt: Vec<Option<K>> = concrete.iter().cloned().map(Some).collect();
         self.apply_func_opt(func, &opt)
     }
@@ -1772,15 +1776,7 @@ impl<'a> Engine<'a> {
         let vals: Vec<K> = args.iter().map(|a| a.clone().unwrap_or(K::Null)).collect();
         match func {
             Func::Prim(sym) => self.call_prim(*sym, &vals),
-            Func::Lambda(lam) => {
-                self.running.push(lam.clone());
-                let result = crate::limits::nested(|| self.call_lambda(lam, &vals));
-                if result.is_err() && self.backtrace.is_empty() {
-                    self.backtrace = self.frames();
-                }
-                self.running.pop();
-                result
-            }
+            Func::Lambda(lam) => self.invoke(lam.clone(), |engine| engine.call_with(lam, &vals)),
             Func::Proj { func: inner, args: bound, .. } => {
                 let mut merged: Vec<Option<K>> = Vec::with_capacity(bound.len());
                 let mut vi = 0usize;
@@ -1884,7 +1880,27 @@ impl<'a> Engine<'a> {
         Ok(K::Sym(tbl))
     }
 
-    fn call_lambda(&mut self, lam: &Lambda, vals: &[K]) -> KResult<K> {
+    /// The code of a function, if it is to run as compiled code.
+    fn compiled(&self, lam: &Lambda) -> Option<Arc<compile::Code>> {
+        match self.ws.host.interpret.load(Ordering::Relaxed) {
+            true => None,
+            false => lam.code.of(lam),
+        }
+    }
+
+    /// Make a call of `lam`, which `call` runs: it is among the functions running meanwhile.
+    fn invoke(&mut self, lam: Arc<Lambda>, call: impl FnOnce(&mut Self) -> KResult<K>) -> KResult<K> {
+        self.running.push(lam);
+        let result = crate::limits::nested(|| call(self));
+        if result.is_err() && self.backtrace.is_empty() {
+            self.backtrace = self.frames();
+        }
+        self.running.pop();
+        result
+    }
+
+    /// Call `lam` with the arguments `vals`.
+    fn call_with(&mut self, lam: &Lambda, vals: &[K]) -> KResult<K> {
         if vals.len() > lam.params.len() && !(lam.params.is_empty() && vals.len() == 1) {
             return Err(KError::rank(format!(
                 "lambda takes {} argument(s), got {}",
@@ -1893,32 +1909,41 @@ impl<'a> Engine<'a> {
             )));
         }
         // (a call that gives fewer values than there are parameters leaves some unset, which the walker sees to)
-        let compiled = !self.ws.host.interpret.load(Ordering::Relaxed) && vals.len() >= lam.params.len();
-        let code = if compiled { lam.code.of(lam) } else { None };
-        let mut frame = self.spare.pop().unwrap_or_default();
-        match &code {
-            Some(code) => {
-                frame.names = Some(code.names.clone());
+        let code = self.compiled(lam).filter(|_| vals.len() >= lam.params.len());
+        self.call_lambda(&lam.ns, code.as_deref(), &lam.body, |frame, _| match frame.names {
+            Some(_) => {
                 frame.registers.extend(lam.params.iter().zip(vals).map(|(_, v)| Some(v.clone())));
-                frame.registers.resize_with(code.registers, || None);
+                frame.registers.resize_with(code.as_ref().map_or(0, |code| code.registers), || None);
             }
             None => lam.params.iter().zip(vals).for_each(|(p, v)| frame.insert(*p, v.clone())),
-        }
-        let saved_ns = std::mem::replace(&mut self.session.current_ns, lam.ns.clone());
-        let saved_tscope = std::mem::take(&mut self.table_scopes);
-        self.locals.push(frame);
+        })
+    }
 
+    /// Run a function's `code`, or else walk its `body`, in its `namespace`, with no columns of a query in sight and a
+    /// frame of its own, into which `fill` puts the arguments, from the caller's frame if they are there.
+    fn call_lambda(&mut self, namespace: &str, code: Option<&compile::Code>, body: &[Expr], fill: impl FnOnce(&mut Frame, Option<&mut Frame>)) -> KResult<K> {
+        let (frame, caller) = self.locals.enter();
+        frame.names = code.map(|code| code.names.clone());
+        fill(frame, caller);
+        let before = (self.session.current_ns != namespace).then(|| std::mem::replace(&mut self.session.current_ns, namespace.to_string()));
+        let scopes = (!self.table_scopes.is_empty()).then(|| std::mem::take(&mut self.table_scopes));
         let result = match code {
-            Some(code) => self.run(&code),
-            None => self.walk(&lam.body),
+            Some(code) => self.run(code),
+            None => self.walk(body),
         };
-
-        if let Some(mut frame) = self.locals.pop() {
-            frame.clear();
-            self.spare.push(frame);
+        self.locals.leave();
+        if let Some(scopes) = scopes {
+            self.table_scopes = scopes;
         }
-        self.table_scopes = saved_tscope;
-        self.session.current_ns = saved_ns;
+        match before {
+            Some(before) => self.session.current_ns = before,
+            // (the body may have made another namespace current, as `\d` does)
+            None if self.session.current_ns != namespace => {
+                self.session.current_ns.clear();
+                self.session.current_ns.push_str(namespace);
+            }
+            None => {}
+        }
         result
     }
 

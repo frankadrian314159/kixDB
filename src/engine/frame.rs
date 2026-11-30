@@ -1,8 +1,34 @@
-//! The locals of a call: registers for the names that compiled code knows, which it reaches by number, and a map for
-//! the others. The tree walker, and what compiled code hands back to it, reach both by name.
+//! The locals of calls: registers for the names that compiled code knows, which it reaches by number, and a map for
+//! the others. The tree walker, and what compiled code hands back to it, reach both by name. A frame is used again by a
+//! later call at the same depth, so that calls need not allocate.
 use crate::sym::SymId;
 use crate::types::K;
 use std::sync::Arc;
+
+/// A copy of a value: of the commonest numbers without going through the code that copies any value.
+#[inline]
+pub(crate) fn copy(value: &K) -> K {
+    match value {
+        K::Long(n) => K::Long(*n),
+        K::Bool(b) => K::Bool(*b),
+        K::Float(x) => K::Float(*x),
+        other => other.clone(),
+    }
+}
+
+/// Let go of what a register held: a number of the commonest kinds holds nothing.
+#[inline(always)]
+fn discard(held: Option<K>) {
+    if matches!(held, None | Some(K::Long(_) | K::Bool(_) | K::Float(_))) {
+        std::mem::forget(held);
+    }
+}
+
+/// Write `value` into a register, letting go of what it held.
+#[inline(always)]
+pub(crate) fn write(register: &mut Option<K>, value: Option<K>) {
+    discard(std::mem::replace(register, value));
+}
 
 #[derive(Default)]
 pub(crate) struct Frame {
@@ -57,11 +83,14 @@ impl Frame {
     }
 
     /// Empty the frame, for another call.
-    #[inline]
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.names = None;
-        self.registers.clear();
-        self.others.clear();
+        while let Some(held) = self.registers.pop() {
+            discard(held);
+        }
+        if !self.others.is_empty() {
+            self.others.clear();
+        }
     }
 }
 
@@ -69,5 +98,45 @@ impl std::ops::Index<&SymId> for Frame {
     type Output = K;
     fn index(&self, name: &SymId) -> &K {
         self.get(name).expect("a local that is there")
+    }
+}
+
+/// The frames of the calls that are running, innermost last, followed by those of calls that have ended.
+#[derive(Default)]
+pub(crate) struct Frames {
+    held: Vec<Frame>,
+    running: usize,
+}
+
+impl Frames {
+    #[inline]
+    pub fn last(&self) -> Option<&Frame> {
+        self.held[..self.running].last()
+    }
+
+    #[inline]
+    pub fn last_mut(&mut self) -> Option<&mut Frame> {
+        self.held[..self.running].last_mut()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.running == 0
+    }
+
+    /// An empty frame for a call that starts, and the frame of the caller, if that is a call.
+    #[inline]
+    pub fn enter(&mut self) -> (&mut Frame, Option<&mut Frame>) {
+        if self.running == self.held.len() {
+            self.held.push(Frame::default());
+        }
+        self.running += 1;
+        let (before, from) = self.held.split_at_mut(self.running - 1);
+        (&mut from[0], before.last_mut())
+    }
+
+    /// The innermost call has ended.
+    pub fn leave(&mut self) {
+        self.running -= 1;
+        self.held[self.running].clear();
     }
 }

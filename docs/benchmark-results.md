@@ -24,11 +24,40 @@ milliseconds:
 | `ticks` | 162 | 140 | 1.2 |
 | `tally` | 215 | 198 | 1.1 |
 
-* Cases that are mostly calls, or writes of globals, gain least: calls go the same way as before.
+* In stages 1 and 2, cases that are mostly calls, or writes of globals, gain least: calls go the same way as before.
 * Float arithmetic on 10,000,000 items inside a function takes as long as before (30 runs of `(x*y)+z-x`: 446 and
   441 ms; of `sum x*(1-y)*1+z`: 497 and 490 ms).
 * The tree walker, which `--interpret` selects, takes 2% to 4% more instructions than before (Callgrind, Linux), as it
   now reaches locals through an interface that compiled code shares.
+
+### Cheaper calls
+
+Stage 3 (calls between compiled functions that allocate nothing, compare-and-branch, reused temporaries) against stages
+1 and 2, measured as above, in a later run: milliseconds, **one run each**. Instructions are Callgrind's, Linux, per
+unit of work.
+
+| Case | Stages 1-2 | Stage 3 | Times faster | Instructions |
+| --- | ---: | ---: | ---: | ---: |
+| `gcds` | 341 | 169 | 2.0 | -54% |
+| `eachboth` | 220 | 125 | 1.8 | |
+| `fib` | 135 | 80 | 1.7 | -46% |
+| `helpers` | 177 | 103 | 1.7 | -47% |
+| `fold` | 205 | 121 | 1.7 | -46% |
+| `each` | 172 | 115 | 1.5 | -40% |
+| `collatz` | 283 | 209 | 1.4 | -34% |
+| `sumsq` | 134 | 106 | 1.3 | -30% |
+| `tally` | 209 | 182 | 1.1 | -11% |
+| `dictionary` | 139 | 129 | 1.1 | -9% |
+| `sieve` | 441 | 401 | 1.1 | -7% |
+| `ticks` | 147 | 134 | 1.1 | |
+| `rows` | 78 | 76 | 1.0 | -2% |
+| `isort` | 370 | 388 | 1.0 | -4% |
+| `newton` | 163 | 176 | 0.9 | -19% |
+
+* `newton` took 8% longer in this run, and about as much longer in an earlier build of stage 3, though it executes fewer
+  instructions; why has not been found.
+* `eachboth`, `fold` and `each` call functions from adverbs, which now takes a shorter way when a function is given just
+  its arguments.
 
 ## Allocator, global reads and global writes
 
