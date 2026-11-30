@@ -427,9 +427,15 @@ pub fn remote_namespaces(client: &mut IpcClient) -> Vec<String> {
 pub fn remote_table_info(client: &mut IpcClient, name: &str) -> Option<TableInfo> {
     let meta_k = client.query_str(&format!("0 ! meta {name}")).ok()?;
     let K::Table(mf) = meta_k else { return None };
-    let keys_vec: Vec<String> = match client.query_str(&format!("keys {name}")).ok()? {
-        K::Vector(ColVec::Sym(_, ks)) => ks.iter().map(|&s| resolve(s).into()).collect(),
-        _ => vec![],
+    // (asked of the list of names, so that nothing reads the table; and a partitioned table has no keys, which kixdb
+    // would load it to find out)
+    let partitioned = matches!(client.query_str(".Q.pt"), Ok(K::Vector(ColVec::Sym(_, names))) if names.contains(&intern(name)));
+    let keys_vec: Vec<String> = match partitioned {
+        true => vec![],
+        false => match client.query_str(&format!("keys {name}")).ok()? {
+            K::Vector(ColVec::Sym(_, ks)) => ks.iter().map(|&s| resolve(s).into()).collect(),
+            _ => vec![],
+        },
     };
     let nrows = client
         .query_str(&format!("count {name}"))
@@ -452,7 +458,11 @@ pub fn remote_table_info(client: &mut IpcClient, name: &str) -> Option<TableInfo
         let is_key = keys_vec.contains(&cname);
         columns.push(ColumnInfo { name: cname, type_char: tc, type_name: tname, attr, is_key });
     }
-    let kind = if keys_vec.is_empty() { ObjectKind::Table } else { ObjectKind::KeyedTable };
+    let kind = match (partitioned, keys_vec.is_empty()) {
+        (true, _) => ObjectKind::PartitionedTable,
+        (false, true) => ObjectKind::Table,
+        (false, false) => ObjectKind::KeyedTable,
+    };
     Some(TableInfo { name: name.to_string(), kind, columns, nrows, approx_bytes: 0 })
 }
 

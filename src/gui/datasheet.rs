@@ -4,7 +4,7 @@ use crate::backend::Backend;
 use crate::ui::{display, Event, ERROR, KEY_HEADER};
 use egui::{Key, RichText, Sense, TextEdit};
 use egui_extras::{Column, TableBuilder};
-use kixdb::inspect::TableInfo;
+use kixdb::inspect::{ObjectKind, TableInfo};
 use kixdb::{tools, K};
 
 const LIMITS: [usize; 4] = [100, 1000, 10_000, 100_000];
@@ -23,12 +23,12 @@ pub struct Datasheet {
     pub key_count: usize,
     pub rows: Vec<Vec<K>>,
     pub total: Option<i64>,
-    limit: usize,
+    pub(crate) limit: usize,
     filter: String,
-    applied_filter: String,
-    sort: Option<(usize, bool)>,
+    pub(crate) applied_filter: String,
+    pub(crate) sort: Option<(usize, bool)>,
     dirty: bool,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
     editing: Option<Edit>,
     selected: Option<usize>,
     confirm_delete: bool,
@@ -65,6 +65,10 @@ impl Datasheet {
         self.info.as_ref().is_some_and(|i| !i.key_columns().is_empty())
     }
 
+    fn partitioned(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.kind == ObjectKind::PartitionedTable)
+    }
+
     pub fn load(&mut self, conn: &mut dyn Backend) {
         self.dirty = false;
         self.error = None;
@@ -72,7 +76,18 @@ impl Datasheet {
         self.confirm_delete = false;
         self.info = conn.table_info(&self.table);
         self.key_count = self.info.as_ref().map(|i| i.key_columns().len()).unwrap_or(0);
+        match self.partitioned() {
+            true => self.error = self.load_partitioned(conn).err(),
+            false => self.load_whole(conn),
+        }
+        self.selected = self.selected.filter(|&r| r < self.rows.len());
+        if self.new_row.len() != self.columns.len() {
+            self.new_row = vec![String::new(); self.columns.len()];
+        }
+    }
 
+    /// The first rows of a table that can be read whole, filtered and sorted, and how many match the filter.
+    fn load_whole(&mut self, conn: &mut dyn Backend) {
         let wh = if self.applied_filter.trim().is_empty() {
             String::new()
         } else {
@@ -101,11 +116,55 @@ impl Datasheet {
                 self.key_count = rs.key_count;
             }
         }
-        self.selected = self.selected.filter(|&r| r < self.rows.len());
         self.total = conn.eval(&format!("count ({base_q})")).ok().and_then(|k| k.as_i64().ok());
-        if self.new_row.len() != self.columns.len() {
-            self.new_row = vec![String::new(); self.columns.len()];
+    }
+
+    /// As `load_whole` for a partitioned table, which may be far larger than memory: it is read a partition at a time,
+    /// and with no filter only as far as the row limit. Sorting would need every row that matches, so the rows are
+    /// sorted only where all of those are shown.
+    fn load_partitioned(&mut self, conn: &mut dyn Backend) -> Result<(), String> {
+        let info = self.info.as_ref().ok_or("table metadata unavailable")?;
+        self.columns = info.columns.iter().map(|c| c.name.clone()).collect();
+        (self.rows, self.total) = (vec![], None);
+        // (the first column is the one that the table is partitioned by)
+        let by = self.columns.first().ok_or("a partitioned table has a column that it is partitioned by")?.clone();
+        let (table, filter) = (self.table.clone(), self.applied_filter.trim().to_string());
+        let count = |conn: &mut dyn Backend, q: String| conn.eval(&q).and_then(|k| k.as_i64()).map_err(|e| e.to_string());
+        let mut total = if filter.is_empty() { count(conn, format!("count {table}"))? } else { 0 };
+        let K::Vector(partitions) = conn.eval(".Q.pv").map_err(|e| e.to_string())? else { return Err("no partitions".into()) };
+        for p in 0..partitions.len() {
+            let mut wh = format!("{by}={}", tools::q_literal(&partitions.get_atom(p)));
+            if filter.is_empty() {
+                if self.rows.len() >= self.limit {
+                    break;
+                }
+            } else {
+                wh = format!("{wh}, {filter}");
+                let matching = count(conn, format!("count select {by} from {table} where {wh}"))?;
+                total += matching;
+                if matching == 0 || self.rows.len() >= self.limit {
+                    continue;
+                }
+            }
+            let res = conn.execute(&format!("{} sublist select from {table} where {wh}", self.limit - self.rows.len()));
+            if let Some(e) = res.first_error() {
+                return Err(e.to_string());
+            }
+            if let Some(rs) = res.resultsets().first() {
+                self.rows.extend(rs.rows.iter().cloned());
+            }
         }
+        self.total = Some(total);
+        let Some((ci, descending)) = self.sort.filter(|&(ci, _)| ci < self.columns.len()) else { return Ok(()) };
+        if self.rows.len() as i64 != total {
+            self.sort = None;
+            return Err(format!("Not sorted: that needs all {total} matching rows of a partitioned table within the row limit."));
+        }
+        self.rows.sort_by(|a, b| {
+            let order = a[ci].k_cmp(&b[ci]);
+            if descending { order.reverse() } else { order }
+        });
+        Ok(())
     }
 
     fn where_for_row(&self, row: usize) -> Option<String> {
@@ -225,8 +284,10 @@ impl Datasheet {
                     ui.label(RichText::new("Double-click a value cell to edit; click row # to select for deletion.").weak());
                 }
             });
+        } else if self.partitioned() {
+            ui.label(RichText::new("Partitioned table (read-only), read a partition at a time; it sorts when all matching rows are shown.").weak());
         } else if self.info.is_some() {
-            ui.label(RichText::new("Unkeyed / partitioned table (read-only grid; apply xkey in Meta/Design to enable row edits).").weak());
+            ui.label(RichText::new("Unkeyed table (read-only grid; apply xkey in Meta/Design to enable row edits).").weak());
         }
 
         if let Some(err) = &self.error {

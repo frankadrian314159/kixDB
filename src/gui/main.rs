@@ -181,6 +181,58 @@ mod tests {
     }
 
     #[test]
+    fn the_datasheet_reads_a_partitioned_table_a_partition_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().display().to_string().replace('\\', "/");
+        let mut embedded = kixdb::Server::new().connect();
+        for day in 1..=3 {
+            embedded.eval(&format!("t: ([] sym: `b`a`c; n: {day}0 + 1 2 3); .Q.dpft[`:{db}; 2026.01.0{day}; `n; `t]")).unwrap();
+        }
+        embedded.eval(&format!("delete t from `.; system \"l {db}\"")).unwrap();
+        let (listener, password) = own_server(None, kixdb::StorageOptions::default(), 0, false).unwrap();
+        let target = remote::Target { port: listener.local_addr().port(), password, ..Default::default() };
+        let mut remote = remote::RemoteBackend::connect(&target).unwrap();
+        remote.eval(&format!("system \"l {db}\"")).unwrap();
+
+        for conn in [&mut embedded as &mut dyn Backend, &mut remote] {
+            let mut ds = datasheet::Datasheet::new("t".into());
+            let shown = |ds: &datasheet::Datasheet| ds.rows.iter().map(|r| r[1].to_string()).collect::<Vec<_>>().join(" ");
+            ds.load(conn);
+            assert_eq!((ds.error.clone(), ds.total, shown(&ds)), (None, Some(9), "11 12 13 21 22 23 31 32 33".into()));
+            assert!(!ds.editable());
+            // a filter, with rows beyond the limit counted but not read
+            (ds.applied_filter, ds.limit) = ("sym<>`a".into(), 3);
+            ds.load(conn);
+            assert_eq!((ds.error.clone(), ds.total, shown(&ds)), (None, Some(6), "11 13 21".into()));
+            // sorting is given up unless every matching row is shown
+            ds.sort = Some((1, true));
+            ds.load(conn);
+            assert!(ds.error.as_ref().unwrap().starts_with("Not sorted") && ds.sort.is_none());
+            (ds.limit, ds.sort) = (100, Some((1, true)));
+            ds.load(conn);
+            assert_eq!((ds.error.clone(), shown(&ds)), (None, "33 31 23 21 13 11".into()));
+            ds.applied_filter = "n>1000".into();
+            ds.load(conn);
+            assert_eq!((ds.error.clone(), ds.total, ds.rows.len(), ds.columns.len()), (None, Some(0), 0, 3));
+            ds.applied_filter = "nothing>1".into();
+            ds.load(conn);
+            assert!(ds.error.is_some() && ds.rows.is_empty());
+        }
+
+        // with no filter, partitions after those that fill the limit are not read, though their rows are counted from the
+        // files' headers: here a column of the second partition is cut off after its header
+        let versions = std::fs::read_dir(dir.path().join("2026.01.02/t")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir());
+        versions.for_each(|version| std::fs::File::options().write(true).open(version.join("sym")).unwrap().set_len(20).unwrap());
+        for conn in [&mut embedded as &mut dyn Backend, &mut remote] {
+            let mut ds = datasheet::Datasheet::new("t".into());
+            ds.limit = 3;
+            ds.load(conn);
+            assert_eq!((ds.error.clone(), ds.rows.len(), ds.total), (None, 3, Some(9)));
+            assert!(conn.eval("select from t").is_err(), "reading the whole table meets the damage");
+        }
+    }
+
+    #[test]
     fn headless_gui_drives_sample_workspace_datasheet_and_remote_ipc() {
         let (listener, password) = own_server(None, kixdb::StorageOptions::default(), 0, false).unwrap();
         let target = remote::Target {
