@@ -1,6 +1,6 @@
 # Bytecode for q functions
 
-**Status: stages 1 to 3 are built; stage 4 is not** (see [Stages](#stages)).
+**Status: all four stages are built** (see [Stages](#stages)).
 
 ## Aim
 
@@ -85,6 +85,20 @@ temporary's register is used again as soon as it is free, so that frames stay sm
 where it is rather than copying it into a register first. Other calls (projections, calls with gaps, primitives,
 adverbs) go the way the walker's calls go.
 
+### Items of lists and dictionaries
+
+```q
+v[i]        / read
+v[i]:x      / written, or changed as by v[i]+:x
+```
+
+An item of a list at a long, or of a dictionary at a key, is read without making a list of arguments. An item of a local
+is written straight into the list or dictionary that its register holds
+([`set_item`](../src/engine/amend.rs)) where it is one item, there already, and of the type that all the others are, and
+the verb, if any, is one that the machine works out itself; what shares the list keeps the old one, and the list loses
+its attribute, as before. Everything else (several items, new keys, other types, globals, which are logged, and locals
+that are not set) is done by the code that the walker uses.
+
 ### A local that may not be set
 
 In kix a name that a function assigns is its local only once that has happened; until then it means the global. Where
@@ -122,7 +136,7 @@ Each stage ends with the tests passing, a measurement and a decision whether to 
 | 1 | Locals behind one interface; the switch | the corpus is no slower | Narrowly missed: the walker takes 2% to 4% more instructions |
 | 2 | Compiler and machine | `sumsq`, `collatz` and `newton` are at least twice as fast | Met: 5.9, 3.2 and 3.4 times ([results](benchmark-results.md)) |
 | 3 | Calls between compiled functions that allocate nothing | `fib` and `gcds` are at least twice as fast | Partly met: `gcds` 2.0 times, `fib` 1.7 ([results](benchmark-results.md#cheaper-calls)) |
-| 4 | Indexed assignment in place on registers, and indexing | `sieve`, `isort` and `dictionary` gain | not built |
+| 4 | Indexed assignment in place on registers, and indexing | `sieve`, `isort` and `dictionary` gain | Met: 3.5, 2.4 and 2.7 times ([results](benchmark-results.md#items-in-place)) |
 
 What is left of the cost of a call is spread over setting up and emptying the frame, the engine's list of running
 functions and its limit on nesting, looking the function up, and each call of q being a call of Rust. Going much further

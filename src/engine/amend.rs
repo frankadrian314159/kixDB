@@ -2,6 +2,8 @@
 //! and not a copy of the value. What cannot be done so, as when a value changes its type, is done by making a new value.
 //! And assignments at depth, `x[i;j]:y`.
 use crate::delta::{ColChange, Changes};
+use crate::engine::atoms::{self, Verb};
+use crate::engine::frame::copy;
 use crate::engine::writes::row_changes;
 use crate::engine::{ops, Engine, Write};
 use crate::error::{KError, KResult};
@@ -12,6 +14,36 @@ use std::sync::Arc;
 /// Whether the items of a column are all of the type that its name says.
 fn typed(column: &ColVec) -> bool {
     !column.is_list() && !matches!(column, ColVec::Enum(..))
+}
+
+/// `x[i]:y`, or with `verb` `x[i]verb:y`, where that takes no more than writing an item: `x` is a list that has an item
+/// at `i`, or a dictionary that has the key `i`, and the new item is of the type that the list, or the dictionary's
+/// values, are all of. `false`, with `x` as it was, if it is anything else, which `amend_where_it_is` and what follows
+/// it see to; where this does it, it does what they do.
+pub(crate) fn set_item(x: &mut K, index: &K, verb: Option<Verb>, y: &K) -> bool {
+    let found = match (&*x, index) {
+        (K::Vector(list), &K::Long(i)) => usize::try_from(i).ok().filter(|&i| i < list.len()).map(|i| (list, i)),
+        (K::Dict(d), key) => match (&*d.keys, &*d.vals) {
+            (K::Vector(keys), K::Vector(vals)) if typed(keys) && key.type_num() == -keys.type_num() => keys.position(key).map(|i| (vals, i)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((list, at)) = found else { return false };
+    let new = match verb {
+        Some(verb) => atoms::apply(verb, &list.get_atom(at), y),
+        None => Some(copy(y)),
+    };
+    let Some(new) = new.filter(|new| typed(list) && new.type_num() == -list.type_num()) else { return false };
+    let list = match x {
+        K::Vector(list) => list,
+        K::Dict(d) => match &mut *Arc::make_mut(d).vals {
+            K::Vector(values) => values,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    list.set_at(at, new).is_ok()
 }
 
 /// What `list,more` adds to the end of `list`, where it keeps its type.

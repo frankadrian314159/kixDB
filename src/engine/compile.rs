@@ -47,7 +47,9 @@ pub(crate) enum Op {
     Global { to: Reg, name: SymId, full: SymId },
     /// An assignment that is more than setting a register: of a global, of a local that may not be set, or with `,`.
     Assign { to: Reg, name: SymId, global: bool, verb: Option<SymId>, from: Operand },
-    IndexAssign { name: SymId, indices: Vec<Option<Operand>>, verb: Option<SymId>, from: Operand },
+    /// `item`: the register of a local that is given one index, and the verb if there is one, with which the item may be
+    /// written straight into what the register holds.
+    IndexAssign { name: SymId, indices: Vec<Option<Operand>>, verb: Option<SymId>, from: Operand, item: Option<(Reg, Option<Verb>)> },
     /// `x name y`. `later`: an argument of another such verb, which may leave a list of floats to be worked out with it.
     Binary { to: Reg, verb: Option<Verb>, name: &'static str, x: Operand, y: Operand, later: bool },
     Unary { to: Reg, name: SymId, x: Operand },
@@ -272,7 +274,10 @@ impl Compiler {
                 let given: Vec<&Expr> = indices.iter().flatten().collect();
                 let value = self.keep(value, &given);
                 let indices = self.arguments(indices, None);
-                self.emit(Op::IndexAssign { name: *name, indices, verb: *op, from: value });
+                let verb = op.map(|op| atoms::verb(resolve(op)));
+                let one = matches!(indices[..], [Some(_)]) && !matches!(verb, Some(None));
+                let item = self.local(*name).filter(|_| one).map(|register| (register, verb.flatten()));
+                self.emit(Op::IndexAssign { name: *name, indices, verb: *op, from: value, item });
                 self.next = mark;
                 self.constant(K::Null)
             }

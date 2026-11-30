@@ -1,6 +1,8 @@
 //! Runs the instructions that `compile.rs` makes, in the frame that the call has made ready. Verbs, calls and
 //! assignments are the engine's own, so that they do what they do where the tree walker runs. A call of a function with
 //! just its arguments goes straight from the caller's registers to the callee's.
+use crate::engine::amend::set_item;
+use crate::engine::atoms::Verb;
 use crate::engine::compile::{Code, Op, Operand, Reg};
 use crate::engine::frame::{copy, write};
 use crate::engine::fuse::{self, Term};
@@ -77,10 +79,27 @@ impl Engine<'_> {
         self.apply_value(&K::Func(Func::Lambda(lambda)), &args)
     }
 
+    /// Write an item into the list or dictionary that the register `to` holds, if `set_item` can: not if the local is not
+    /// set, as it then means a global.
+    fn set_local_item(&mut self, code: &Code, (to, verb): (Reg, Option<Verb>), index: Operand, from: Operand) -> bool {
+        let registers = &mut self.frame().registers;
+        // (taken as copies, as either may be the very value that changes)
+        let (index, y) = (copy(peek(registers, code, index)), copy(peek(registers, code, from)));
+        registers[to].as_mut().is_some_and(|x| set_item(x, &index, verb, &y))
+    }
+
     /// `function` applied to the arguments that `args` names.
     fn call(&mut self, code: &Code, function: &K, args: &[Option<Operand>]) -> KResult<K> {
         if let K::Func(Func::Lambda(lambda)) = function {
             return self.call_function(code, lambda.clone(), args);
+        }
+        // one item of a list or a dictionary needs no list of arguments
+        if let [Some(index)] = *args {
+            match (function, peek(&self.frame().registers, code, index)) {
+                (K::Vector(list), &K::Long(i)) => return Ok(list.get_signed(i)),
+                (K::Dict(d), key) if key.is_atom() && !matches!(key, K::Null) => return ops::dict_lookup(d, key),
+                _ => {}
+            }
         }
         let args = self.given(code, args);
         match (function, args.as_slice()) {
@@ -120,7 +139,12 @@ impl Engine<'_> {
                     self.halted()?;
                     self.put(to, value);
                 }
-                Op::IndexAssign { name, ref indices, verb, from } => {
+                Op::IndexAssign { name, ref indices, verb, from, item } => {
+                    if let (Some(item), [Some(index)]) = (item, &indices[..]) {
+                        if self.set_local_item(code, item, *index, from) {
+                            continue;
+                        }
+                    }
                     let value = self.take(code, from);
                     let indices = self.given(code, indices);
                     self.index_assign(name, &indices, verb, &value)?;

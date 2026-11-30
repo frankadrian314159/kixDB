@@ -87,6 +87,34 @@ fn calls_between_functions_do_what_they_did() {
 }
 
 #[test]
+fn items_are_read_and_set_as_they_were() {
+    // each of these as the value of a local `v`, changed or read at `i` with `y`
+    let held = [
+        "10 20 30", "1.5 2.5 3.5", "101b", "`a`b`c", "2026.01.01 2026.01.02", "\"abc\"", "`s#1 2 3", "(1;`a;\"x\")",
+        "(\"ab\";\"cd\")", "1 2 3i", "`a`b!1 2", "`a`b!1.5 2.5", "`a`b!10b", "`a`b!(1 2;`x)", "10 20!`x`y", "`s#1 5!7 8",
+        "([] a:1 2)", "([k:1 2] a:3 4)", "()", "5",
+    ];
+    let given = [("0", "7"), ("1", "2.5"), ("2", "0b"), ("0", "`z"), ("5", "1"), ("-1", "1"), ("0N", "1"), ("1i", "4"), ("0 1", "9"),
+        ("`a", "7"), ("`a", "7.5"), ("`z", "1"), ("10", "`w"), ("5", "9"), ("0", "v"), ("::", "1"), ("0", "0N")];
+    let mut cases = vec![];
+    for v in held {
+        for (i, y) in given {
+            for change in [":", "+:", "-:", "&:", "%:", ",:"] {
+                cases.push(format!("{{[i] v:{v}; w:v; v[i]{change}{y}; (v; w; attr v)}} {i}"));
+            }
+            cases.push(format!("{{[i] v:{v}; (v i; v[i])}} {i}"));
+        }
+    }
+    cases.extend([
+        // the list itself as the index or the value, a local that may not be set, and globals
+        "{v:2 0 1; v[v 0]:v 1; v}[]", "{v:1 2 3; v[v 0]+:v[1]; v}[]", "{[c] if[c; v:1 2]; v[0]:9; v} 1b", "{[c] if[c; v:1 2]; v[0]:9; v} 0b",
+        "{v[1]:7; v 1}[]", "{w:v; w[0]:100; (w;v)}[]", "{[i] v i} 1", "{v:1 2; v[(v:3 4 5)2]:0; v}[]", "{v:1 2; v[0]:(v:3 4 5) 2; v}[]",
+        "{p:5#1b; p[0 1]:0b; i:2; while[i<5; p[i]:0b; i+:2]; p}[]", "{d:`a`b!1 2; do[3; d[`a]+:10]; (d; d`a; d`q)}[]",
+    ].map(String::from));
+    agree("g: 0; h: 0; v: 1 2 3", &cases);
+}
+
+#[test]
 fn large_lists_of_floats_are_still_gone_through_once() {
     let cases = [
         "{[x;y] sum (x*y)+x-y}[f; f]", "{[x] r: x*2*x+1; (sum r; type r)} f", "{[x;k] sum x+x*k+x} [f; 3]", "{[x] x:x+x*x; sum x} f",

@@ -54,10 +54,24 @@ unit of work.
 | `isort` | 370 | 388 | 1.0 | -4% |
 | `newton` | 163 | 176 | 0.9 | -19% |
 
-* `newton` took 8% longer in this run, and about as much longer in an earlier build of stage 3, though it executes fewer
-  instructions; why has not been found.
+* `newton` took 8% longer in this run, though it executes fewer instructions. In the run below, the same build of stage
+  3 took 193 ms and stage 4 169 ms, so single runs of this case differ by more than that.
 * `eachboth`, `fold` and `each` call functions from adverbs, which now takes a shorter way when a function is given just
   its arguments.
+
+### Items in place
+
+Stage 4 (an item of a local written straight into it, and one item read without a list of arguments) against stage 3,
+measured as above, in a later run: milliseconds, **one run each**.
+
+| Case | Stage 3 | Stage 4 | Times faster |
+| --- | ---: | ---: | ---: |
+| `sieve` | 437 | 124 | 3.5 |
+| `dictionary` | 133 | 50 | 2.7 |
+| `isort` | 383 | 162 | 2.4 |
+
+`rows` (80 to 70) and `ticks` (137 to 126) also read items one at a time. The times of the cases that do not are up to
+14% apart between the two builds, which single runs do not tell from chance.
 
 ## Allocator, global reads and global writes
 
