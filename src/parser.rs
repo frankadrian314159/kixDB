@@ -10,6 +10,7 @@ use crate::error::{KError, KResult};
 use crate::lexer::{Lexer, Tok};
 use crate::sym::{intern, resolve, SymId};
 use crate::types::{Attr, ColVec, Func, K};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Unary keyword verbs in `q` (when used without brackets in prefix position `verb expr`, they take the whole RHS).
@@ -21,6 +22,7 @@ pub fn is_unary_keyword(s: &str) -> bool {
             | "null"
             | "string"
             | "reciprocal"
+            | "exit"
             | "floor"
             | "ceiling"
             | "signum"
@@ -189,6 +191,20 @@ pub fn is_nary_keyword(s: &str) -> bool {
 
 pub fn is_builtin_verb(s: &str) -> bool {
     is_unary_keyword(s) || is_binary_keyword(s) || is_nary_keyword(s)
+}
+
+/// `is_builtin_verb` of a symbol's name, remembered, as every read of a global asks it.
+pub fn names_builtin(id: SymId) -> bool {
+    // (a symbol and its answer in each place, found by the symbol's low bits: another there is forgotten)
+    static KNOWN: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+    let place = &KNOWN[id.0 as usize % KNOWN.len()];
+    let known = place.load(Ordering::Relaxed);
+    if known >> 1 == u64::from(id.0) + 1 {
+        return known & 1 == 1;
+    }
+    let answer = is_builtin_verb(resolve(id));
+    place.store((u64::from(id.0) + 1) << 1 | u64::from(answer), Ordering::Relaxed);
+    answer
 }
 
 pub fn parse_script(src: &str) -> KResult<Vec<Expr>> {

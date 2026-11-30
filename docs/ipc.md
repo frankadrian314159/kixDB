@@ -39,7 +39,7 @@ A function assigned to one of these names is called by `kix-serve`, `kix -p` and
 | `.z.ts` | the time (UTC timestamp) | every `\t` milliseconds, in `kix` and `kix-serve` |
 | `.z.vs` | name, `()` | a global in the root namespace is set (the indices of an amend are not given) |
 | `.z.pi` | the line | in the shell, in place of evaluating what is typed (not system commands) |
-| `.z.exit` | the exit code | the shell ends (`kix-serve`, which is stopped by a signal, does not call it) |
+| `.z.exit` | the exit code | the shell ends, [`exit` and `\\`](shell-and-gui.md#kix) included (`kix-serve`, which is stopped by a signal, does not call it) |
 
 In a callback `.z.w` is the client's handle, `.z.a` its address and `.z.u` its user. `\x .z.pg` restores a default.
 What `show`, `0N!` and `-1` print in a callback, or while a client's request runs, goes to the console of the process.

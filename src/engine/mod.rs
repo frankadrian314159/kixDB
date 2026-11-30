@@ -2,10 +2,12 @@
 //! protected evaluation (`@[f;x;h]` / `.[f;args;h]`), views (`::`), and system commands (`\...`).
 mod amend;
 mod atoms;
+mod compile;
 pub mod joins;
 pub mod builtins;
 mod dotz;
 mod enums;
+mod frame;
 mod fuse;
 pub mod files;
 mod hdb;
@@ -20,12 +22,16 @@ pub mod rows;
 mod shell;
 pub mod writes;
 pub mod tree;
+mod vm;
 mod typed;
 mod windows;
 
 use crate::ast::Expr;
+pub(crate) use compile::Compiled;
+pub(crate) use frame::Frame;
+use frame::Frames;
 use crate::error::{KError, KResult};
-use crate::parser::{is_binary_keyword, is_nary_keyword, is_unary_keyword, parse_script};
+use crate::parser::{is_unary_keyword, names_builtin, parse_script};
 use crate::persist::{LogOp, Persist, Replicator};
 use crate::storage::{self, PartitionedTable};
 use crate::sym::{intern, resolve, sym_count, SymId};
@@ -36,7 +42,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 // ----- Result & Event types for CLI, GUI, and Cluster -----------------------
@@ -160,6 +166,16 @@ impl std::fmt::Debug for Opener {
     }
 }
 
+/// Ends the process with the exit code it is given, as `exit` and `\\` ask, when they are asked by what the process
+/// runs between statements.
+pub struct Quitter(pub Box<dyn Fn(i32) + Send + Sync>);
+
+impl std::fmt::Debug for Quitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quitter")
+    }
+}
+
 /// What a workspace shares with the processes that serve it, and with its copies.
 #[derive(Debug, Default)]
 pub struct Host {
@@ -177,6 +193,11 @@ pub struct Host {
     pub port: AtomicU16,
     /// How `\p` opens a port, in a process that can.
     pub opener: OnceLock<Opener>,
+    /// How q ends the process, in one that lets it.
+    pub quitter: OnceLock<Quitter>,
+    /// Set (`kix --interpret`, or `KIX_INTERPRET` in the environment) to run functions by walking their syntax trees,
+    /// not as compiled code.
+    pub interpret: AtomicBool,
     /// The directory that `\cd` chose, from which relative paths are then taken.
     pub cwd: Mutex<Option<PathBuf>>,
     /// `\W` and `\z`.
@@ -196,13 +217,13 @@ pub struct Workspace {
     pub host: Arc<Host>,
     /// (with the faster hash function: every use of a global looks it up)
     pub vars: Shared<foldhash::HashMap<SymId, K>>,
-    pub views: Shared<HashMap<SymId, ViewDef>>,
+    pub views: Shared<foldhash::HashMap<SymId, ViewDef>>,
     pub dist: Shared<HashMap<SymId, DistMode>>,
-    pub partitioned: Shared<HashMap<SymId, PartitionedTable>>,
+    pub partitioned: Shared<foldhash::HashMap<SymId, PartitionedTable>>,
     /// Global tables loaded directly from splayed directories (for `.Q.qp`).
     pub splayed: Shared<HashSet<SymId>>,
     /// Variables whose value readers of the log may not have (read from files): their next change is logged whole.
-    pub unlogged: HashSet<SymId>,
+    pub unlogged: foldhash::HashSet<SymId>,
     pub data_dir: Option<PathBuf>,
     pub clock: u64,
     pub epoch: u64,
@@ -221,13 +242,13 @@ impl Default for Workspace {
 impl Workspace {
     pub fn new() -> Self {
         Self {
-            host: Arc::default(),
+            host: Arc::new(Host { interpret: AtomicBool::new(std::env::var_os("KIX_INTERPRET").is_some()), ..Host::default() }),
             vars: Shared::default(),
             views: Shared::default(),
             dist: Shared::default(),
             partitioned: Shared::default(),
             splayed: Shared::default(),
-            unlogged: HashSet::new(),
+            unlogged: Default::default(),
             data_dir: None,
             clock: 0,
             epoch: 0,
@@ -295,6 +316,9 @@ pub struct SessionState {
     pub console: bool,
     /// Set (from any thread) to stop what the session is evaluating before its next step, with `'stop`.
     pub cancel: Arc<AtomicBool>,
+    /// The exit code that q asked the process to end with (`exit`, `\\`): nothing more is evaluated until the program
+    /// that holds the session has taken it.
+    pub quit: Option<i32>,
 }
 
 impl SessionState {
@@ -308,6 +332,7 @@ impl SessionState {
             deferred: None,
             console: false,
             cancel: Arc::default(),
+            quit: None,
         }
     }
 }
@@ -334,15 +359,10 @@ pub enum Write {
     Change(crate::delta::Changes),
 }
 
-/// The locals of a call.
-pub(crate) type Frame = foldhash::HashMap<SymId, K>;
-
 pub struct Engine<'a> {
     pub ws: &'a mut Workspace,
     pub session: &'a mut SessionState,
-    pub(crate) locals: Vec<Frame>,
-    /// Emptied frames of calls that have ended, for later calls to use.
-    spare: Vec<Frame>,
+    pub(crate) locals: Frames,
     table_scopes: Vec<TableScope>,
     /// The lambdas being called, innermost last.
     running: Vec<Arc<Lambda>>,
@@ -378,8 +398,7 @@ impl<'a> Engine<'a> {
         Self {
             ws,
             session,
-            locals: Vec::new(),
-            spare: Vec::new(),
+            locals: Frames::default(),
             table_scopes: Vec::new(),
             running: Vec::new(),
             backtrace: Vec::new(),
@@ -423,6 +442,69 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// `exit code` and `\\`: nothing more is evaluated, and the program that holds the session ends the process.
+    fn quit(&mut self, code: i32) -> KResult<K> {
+        // (as with `\p`, not for clients; nor, while a port is open, for what they may leave the process to run)
+        if self.session.client.is_some() || !self.session.console && self.ws.host.port.load(Ordering::SeqCst) != 0 {
+            return Err(KError::new("access", "ending the process is not for clients, nor for what they may leave it to run"));
+        }
+        if self.ws.host.quitter.get().is_none() {
+            return Err(KError::nyi("ending this program from q"));
+        }
+        self.session.quit = Some(code);
+        Err(KError::new("exit", "the process is ending"))
+    }
+
+    /// `name : rhs`, `name :: rhs` (`global`) or `name op: rhs`; gives the value that `name` then has.
+    fn assign(&mut self, name: SymId, global: bool, op: Option<SymId>, rhs: K) -> KResult<K> {
+        // (`n+:1` in a function changes the global `n`, unless the function has a local of that name; a name with a
+        // namespace, as `.u.w`, is always a global's)
+        let global = global || resolve(name).starts_with('.') || op.is_some() && self.global_to_change(name).is_some();
+        if op.is_some_and(|op| resolve(op) == ",") {
+            if let Some(value) = self.append_where_it_is(name, global, &rhs)? {
+                return Ok(value);
+            }
+        }
+        let final_val = match op {
+            Some(op) => {
+                let cur = self.get_var(name)?;
+                match (resolve(op), &cur, &rhs) {
+                    // what is added to an enumeration is enumerated first
+                    (",", K::Vector(ColVec::Enum(tag, _)), more) => {
+                        let more = self.enumerate(*tag, more)?;
+                        self.eval_binary_dispatch(",", &cur, &more)?
+                    }
+                    (",", K::Vector(list), more) if !list.is_list() && more.type_num().abs() != list.type_num() && more.count() > 0 => {
+                        return Err(KError::ty("what is added must have the type of the list"));
+                    }
+                    (",", K::Table(_), _) => self.append_to_table(&cur, &rhs, false)?.0,
+                    (op, ..) => self.eval_binary_dispatch(op, &cur, &rhs)?,
+                }
+            }
+            None => rhs,
+        };
+        match self.locals.last_mut().filter(|f| !global || f.contains_key(&name)) {
+            Some(frame) => frame.insert(name, final_val.clone()),
+            None => self.set_global(name, final_val.clone())?,
+        }
+        Ok(final_val)
+    }
+
+    /// `name[indices] : rhs`, or `name[indices] op: rhs`.
+    fn index_assign(&mut self, name: SymId, indices: &[Option<K>], op: Option<SymId>, rhs: &K) -> KResult<()> {
+        if self.amend_where_it_is(name, indices, op, rhs)? {
+            return Ok(());
+        }
+        let is_local = self.locals.last().is_some_and(|f| f.contains_key(&name));
+        let target = self.get_var(name)?;
+        let target = self.amend_in_place(target, indices, op, rhs)?;
+        match self.locals.last_mut().filter(|_| is_local) {
+            Some(frame) => frame.insert(name, target),
+            None => self.set_global(name, target)?,
+        }
+        Ok(())
+    }
+
     pub fn eval_stmts(&mut self, stmts: &[Expr]) -> KResult<K> {
         let mut last = K::Null;
         for s in stmts {
@@ -451,6 +533,9 @@ impl<'a> Engine<'a> {
         for (i, s) in stmts.iter().enumerate() {
             let result = self.eval_expr(s);
             events.append(&mut self.messages);
+            if self.session.quit.is_some() {
+                break;
+            }
             match result {
                 Ok(val) => {
                     // kdb+ prints nothing for a top-level assignment, nor for a line that ends with a semicolon (which
@@ -662,7 +747,8 @@ impl<'a> Engine<'a> {
         }
         // `.z.vs` hears of each global set in the root namespace
         let watched = !self.replaying && !self.watching;
-        let watcher = watched.then(|| self.ws.vars.get(&intern(".z.vs")).cloned()).flatten();
+        static WATCHER: LazyLock<SymId> = LazyLock::new(|| intern(".z.vs"));
+        let watcher = watched.then(|| self.ws.vars.get(&*WATCHER).cloned()).flatten();
         let set: Vec<SymId> = match watcher {
             Some(_) => writes.iter().filter(|w| !matches!(w.1, Write::Value(None)) && !resolve(w.0).starts_with('.')).map(|w| w.0).collect(),
             None => vec![],
@@ -790,11 +876,14 @@ impl<'a> Engine<'a> {
         let s = resolve(name);
 
         // 3. Built-in keywords & `.z` / `.Q` / `.kix` namespaces
-        if is_unary_keyword(s) || is_binary_keyword(s) || is_nary_keyword(s) {
+        if names_builtin(name) {
             return Ok(K::Func(Func::Prim(name)));
         }
-        if let Some(sys_val) = self.eval_builtin_ns(s)? {
-            return Ok(sys_val);
+        // (those of q's namespaces all start with a dot)
+        if s.starts_with('.') {
+            if let Some(sys_val) = self.eval_builtin_ns(s)? {
+                return Ok(sys_val);
+            }
         }
         // (a file, named by `insert`, an amend or a query, holds a value as a global does)
         if let Some(file) = s.strip_prefix(':') {
@@ -999,10 +1088,19 @@ impl<'a> Engine<'a> {
         result
     }
 
-    fn step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+    /// Signal that nothing more is to be evaluated, if the request has been cancelled or the process is ending.
+    fn halted(&self) -> KResult<()> {
         if self.session.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(KError::new("stop", "the request was cancelled").into());
+            return Err(KError::new("stop", "the request was cancelled"));
         }
+        if self.session.quit.is_some() {
+            return Err(KError::new("exit", "the process is ending"));
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+        self.halted()?;
         match expr {
             Expr::Nop => Ok(K::Null),
             Expr::Lit(k) => Ok(k.clone()),
@@ -1050,6 +1148,7 @@ impl<'a> Engine<'a> {
                 body: body.clone(),
                 source: source.clone(),
                 ns: self.session.current_ns.clone(),
+                code: Default::default(),
             })))),
 
             Expr::Adverb { kind, func } => {
@@ -1219,38 +1318,7 @@ impl<'a> Engine<'a> {
                 }
 
                 let rhs = self.eval_step(val)?;
-                // (`n+:1` in a function changes the global `n`, unless the function has a local of that name; a name with a
-                // namespace, as `.u.w`, is always a global's)
-                let global = *global || resolve(*name).starts_with('.') || op.is_some() && self.global_to_change(*name).is_some();
-                if op.is_some_and(|op| resolve(op) == ",") {
-                    if let Some(value) = self.append_where_it_is(*name, global, &rhs)? {
-                        return Ok(value);
-                    }
-                }
-                let final_val = if let Some(op_sym) = op {
-                    let cur = self.get_var(*name)?;
-                    match (resolve(*op_sym), &cur, &rhs) {
-                        // what is added to an enumeration is enumerated first
-                        (",", K::Vector(ColVec::Enum(tag, _)), more) => {
-                            let more = self.enumerate(*tag, more)?;
-                            self.eval_binary_dispatch(",", &cur, &more)?
-                        }
-                        (",", K::Vector(list), more) if !list.is_list() && more.type_num().abs() != list.type_num() && more.count() > 0 => {
-                            return Err(KError::ty("what is added must have the type of the list").into());
-                        }
-                        (",", K::Table(_), _) => self.append_to_table(&cur, &rhs, false)?.0,
-                        (op, ..) => self.eval_binary_dispatch(op, &cur, &rhs)?,
-                    }
-                } else {
-                    rhs
-                };
-
-                if self.locals.last().is_some_and(|f| !global || f.contains_key(name)) {
-                    self.locals.last_mut().unwrap().insert(*name, final_val.clone());
-                } else {
-                    self.set_global(*name, final_val.clone())?;
-                }
-                Ok(final_val)
+                Ok(self.assign(*name, *global, *op, rhs)?)
             }
 
             Expr::IndexAssign { name, indices, op, val } => {
@@ -1261,17 +1329,7 @@ impl<'a> Engine<'a> {
                         idx_vals[i] = Some(self.eval_step(e)?);
                     }
                 }
-                if self.amend_where_it_is(*name, &idx_vals, *op, &rhs)? {
-                    return Ok(K::Null);
-                }
-                let is_local = self.locals.last().is_some_and(|f| f.contains_key(name));
-                let mut target = self.get_var(*name)?;
-                target = self.amend_in_place(target, &idx_vals, *op, &rhs)?;
-                if is_local {
-                    self.locals.last_mut().unwrap().insert(*name, target);
-                } else {
-                    self.set_global(*name, target)?;
-                }
+                self.index_assign(*name, &idx_vals, *op, &rhs)?;
                 Ok(K::Null)
             }
 
@@ -1448,6 +1506,7 @@ impl<'a> Engine<'a> {
         }
         let x = &*ops::unary_given(name, x);
         match name {
+            "exit" => self.quit(i32::try_from(x.as_i64()?).map_err(|_| KError::domain("exit takes a small whole number"))?),
             "tables" => {
                 // the tables of the namespace named, else of the current one
                 let namespace = match x {
@@ -1683,6 +1742,12 @@ impl<'a> Engine<'a> {
     }
 
     pub fn apply_func(&mut self, func: &Func, concrete: &[K]) -> KResult<K> {
+        // (a function given just what it takes needs no list of what is given and what is left out)
+        if let Func::Lambda(lam) = func {
+            if !concrete.is_empty() && concrete.len() == lam.params.len() && (concrete.len() == 1 || !concrete.contains(&K::Null)) {
+                return self.invoke(lam.clone(), |engine| engine.call_with(lam, concrete));
+            }
+        }
         let opt: Vec<Option<K>> = concrete.iter().cloned().map(Some).collect();
         self.apply_func_opt(func, &opt)
     }
@@ -1711,15 +1776,7 @@ impl<'a> Engine<'a> {
         let vals: Vec<K> = args.iter().map(|a| a.clone().unwrap_or(K::Null)).collect();
         match func {
             Func::Prim(sym) => self.call_prim(*sym, &vals),
-            Func::Lambda(lam) => {
-                self.running.push(lam.clone());
-                let result = crate::limits::nested(|| self.call_lambda(lam, &vals));
-                if result.is_err() && self.backtrace.is_empty() {
-                    self.backtrace = self.frames();
-                }
-                self.running.pop();
-                result
-            }
+            Func::Lambda(lam) => self.invoke(lam.clone(), |engine| engine.call_with(lam, &vals)),
             Func::Proj { func: inner, args: bound, .. } => {
                 let mut merged: Vec<Option<K>> = Vec::with_capacity(bound.len());
                 let mut vi = 0usize;
@@ -1823,7 +1880,27 @@ impl<'a> Engine<'a> {
         Ok(K::Sym(tbl))
     }
 
-    fn call_lambda(&mut self, lam: &Lambda, vals: &[K]) -> KResult<K> {
+    /// The code of a function, if it is to run as compiled code.
+    fn compiled(&self, lam: &Lambda) -> Option<Arc<compile::Code>> {
+        match self.ws.host.interpret.load(Ordering::Relaxed) {
+            true => None,
+            false => lam.code.of(lam),
+        }
+    }
+
+    /// Make a call of `lam`, which `call` runs: it is among the functions running meanwhile.
+    fn invoke(&mut self, lam: Arc<Lambda>, call: impl FnOnce(&mut Self) -> KResult<K>) -> KResult<K> {
+        self.running.push(lam);
+        let result = crate::limits::nested(|| call(self));
+        if result.is_err() && self.backtrace.is_empty() {
+            self.backtrace = self.frames();
+        }
+        self.running.pop();
+        result
+    }
+
+    /// Call `lam` with the arguments `vals`.
+    fn call_with(&mut self, lam: &Lambda, vals: &[K]) -> KResult<K> {
         if vals.len() > lam.params.len() && !(lam.params.is_empty() && vals.len() == 1) {
             return Err(KError::rank(format!(
                 "lambda takes {} argument(s), got {}",
@@ -1831,40 +1908,56 @@ impl<'a> Engine<'a> {
                 vals.len()
             )));
         }
-        let mut frame = self.spare.pop().unwrap_or_default();
-        for (p, v) in lam.params.iter().zip(vals.iter()) {
-            frame.insert(*p, v.clone());
-        }
-        let saved_ns = std::mem::replace(&mut self.session.current_ns, lam.ns.clone());
-        let saved_tscope = std::mem::take(&mut self.table_scopes);
-        self.locals.push(frame);
+        // (a call that gives fewer values than there are parameters leaves some unset, which the walker sees to)
+        let code = self.compiled(lam).filter(|_| vals.len() >= lam.params.len());
+        self.call_lambda(&lam.ns, code.as_deref(), &lam.body, |frame, _| match frame.names {
+            Some(_) => {
+                frame.registers.extend(lam.params.iter().zip(vals).map(|(_, v)| Some(v.clone())));
+                frame.registers.resize_with(code.as_ref().map_or(0, |code| code.registers), || None);
+            }
+            None => lam.params.iter().zip(vals).for_each(|(p, v)| frame.insert(*p, v.clone())),
+        })
+    }
 
+    /// Run a function's `code`, or else walk its `body`, in its `namespace`, with no columns of a query in sight and a
+    /// frame of its own, into which `fill` puts the arguments, from the caller's frame if they are there.
+    fn call_lambda(&mut self, namespace: &str, code: Option<&compile::Code>, body: &[Expr], fill: impl FnOnce(&mut Frame, Option<&mut Frame>)) -> KResult<K> {
+        let (frame, caller) = self.locals.enter();
+        frame.names = code.map(|code| code.names.clone());
+        fill(frame, caller);
+        let before = (self.session.current_ns != namespace).then(|| std::mem::replace(&mut self.session.current_ns, namespace.to_string()));
+        let scopes = (!self.table_scopes.is_empty()).then(|| std::mem::take(&mut self.table_scopes));
+        let result = match code {
+            Some(code) => self.run(code),
+            None => self.walk(body),
+        };
+        self.locals.leave();
+        if let Some(scopes) = scopes {
+            self.table_scopes = scopes;
+        }
+        match before {
+            Some(before) => self.session.current_ns = before,
+            // (the body may have made another namespace current, as `\d` does)
+            None if self.session.current_ns != namespace => {
+                self.session.current_ns.clear();
+                self.session.current_ns.push_str(namespace);
+            }
+            None => {}
+        }
+        result
+    }
+
+    /// The statements of a function's body, as the tree walker evaluates them: gives the value of the last.
+    fn walk(&mut self, body: &[Expr]) -> KResult<K> {
         let mut last = K::Null;
-        let mut err: Option<KError> = None;
-        for expr in &lam.body {
+        for expr in body {
             match self.eval_step(expr) {
                 Ok(v) => last = v,
-                Err(StepErr::Ret(r)) => {
-                    last = r.0;
-                    break;
-                }
-                Err(StepErr::Err(e)) => {
-                    err = Some(e);
-                    break;
-                }
+                Err(StepErr::Ret(r)) => return Ok(r.0),
+                Err(StepErr::Err(e)) => return Err(e),
             }
         }
-
-        if let Some(mut frame) = self.locals.pop() {
-            frame.clear();
-            self.spare.push(frame);
-        }
-        self.table_scopes = saved_tscope;
-        self.session.current_ns = saved_ns;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(last),
-        }
+        Ok(last)
     }
 
     /// Evaluate `f peach rhs` across Rayon worker threads when `f` is pure and `rhs` is a vector or dictionary.
@@ -2775,7 +2868,9 @@ impl<'a> Engine<'a> {
                 crate::display::apply(*held);
                 Ok(K::Null)
             }
-            "\\" => Ok(K::Null),
+            // (in a program that q cannot end, such as one that embeds the engine, `\\` does nothing)
+            "\\" if self.ws.host.quitter.get().is_none() => Ok(K::Null),
+            "\\" => self.quit(0),
             "cd" if arg.is_empty() => Ok(K::string(&self.directory()?.to_string_lossy())),
             // (setting them acts on the whole process: not for clients, nor for what they leave the process to run)
             "cd" | "p" if !arg.is_empty() && !self.session.console => {

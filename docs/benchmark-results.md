@@ -1,5 +1,151 @@
 # Benchmark results: scale factor 0.3
 
+## Functions as compiled code
+
+Measured 2026-11-30 on the [loops corpus](benchmarks.md#loops-and-calls): commit `8605229`, and functions compiled to
+[bytecode](bytecode-design.md) (stages 1 and 2). Windows, mains power, run back to back, **one run each**,
+milliseconds:
+
+| Case | Before | now | Times faster |
+| --- | ---: | ---: | ---: |
+| `sumsq` | 767 | 129 | 5.9 |
+| `collatz` | 861 | 267 | 3.2 |
+| `newton` | 569 | 166 | 3.4 |
+| `helpers` | 334 | 164 | 2.0 |
+| `sieve` | 711 | 414 | 1.7 |
+| `rows` | 123 | 77 | 1.6 |
+| `gcds` | 468 | 304 | 1.5 |
+| `isort` | 576 | 384 | 1.5 |
+| `eachboth` | 306 | 207 | 1.5 |
+| `fold` | 293 | 191 | 1.5 |
+| `dictionary` | 214 | 142 | 1.5 |
+| `fib` | 190 | 132 | 1.4 |
+| `each` | 211 | 160 | 1.3 |
+| `ticks` | 162 | 140 | 1.2 |
+| `tally` | 215 | 198 | 1.1 |
+
+* In stages 1 and 2, cases that are mostly calls, or writes of globals, gain least: calls go the same way as before.
+* Float arithmetic on 10,000,000 items inside a function takes as long as before (30 runs of `(x*y)+z-x`: 446 and
+  441 ms; of `sum x*(1-y)*1+z`: 497 and 490 ms).
+* The tree walker, which `--interpret` selects, takes 2% to 4% more instructions than before (Callgrind, Linux), as it
+  now reaches locals through an interface that compiled code shares.
+
+### Cheaper calls
+
+Stage 3 (calls between compiled functions that allocate nothing, compare-and-branch, reused temporaries) against stages
+1 and 2, measured as above, in a later run: milliseconds, **one run each**. Instructions are Callgrind's, Linux, per
+unit of work.
+
+| Case | Stages 1-2 | Stage 3 | Times faster | Instructions |
+| --- | ---: | ---: | ---: | ---: |
+| `gcds` | 341 | 169 | 2.0 | -54% |
+| `eachboth` | 220 | 125 | 1.8 | |
+| `fib` | 135 | 80 | 1.7 | -46% |
+| `helpers` | 177 | 103 | 1.7 | -47% |
+| `fold` | 205 | 121 | 1.7 | -46% |
+| `each` | 172 | 115 | 1.5 | -40% |
+| `collatz` | 283 | 209 | 1.4 | -34% |
+| `sumsq` | 134 | 106 | 1.3 | -30% |
+| `tally` | 209 | 182 | 1.1 | -11% |
+| `dictionary` | 139 | 129 | 1.1 | -9% |
+| `sieve` | 441 | 401 | 1.1 | -7% |
+| `ticks` | 147 | 134 | 1.1 | |
+| `rows` | 78 | 76 | 1.0 | -2% |
+| `isort` | 370 | 388 | 1.0 | -4% |
+| `newton` | 163 | 176 | 0.9 | -19% |
+
+* `newton` took 8% longer in this run, though it executes fewer instructions. In the run below, the same build of stage
+  3 took 193 ms and stage 4 169 ms, so single runs of this case differ by more than that.
+* `eachboth`, `fold` and `each` call functions from adverbs, which now takes a shorter way when a function is given just
+  its arguments.
+
+### Items in place
+
+Stage 4 (an item of a local written straight into it, and one item read without a list of arguments) against stage 3,
+measured as above, in a later run: milliseconds, **one run each**.
+
+| Case | Stage 3 | Stage 4 | Times faster |
+| --- | ---: | ---: | ---: |
+| `sieve` | 437 | 124 | 3.5 |
+| `dictionary` | 133 | 50 | 2.7 |
+| `isort` | 383 | 162 | 2.4 |
+
+`rows` (80 to 70) and `ticks` (137 to 126) also read items one at a time. The times of the cases that do not are up to
+14% apart between the two builds, which single runs do not tell from chance.
+
+## Allocator, global reads and global writes
+
+Measured 2026-11-30 on the [loops corpus](benchmarks.md#loops-and-calls): commit `8530baa` and this change, which acts
+on the profile in the next section. The `kix` shell now uses mimalloc, as `kix-serve` does; a read of a global no longer
+compares its name with those of the built-in verbs each time; a write of a global no longer interns `.z.vs` each time,
+and its maps hash with the faster function. Milliseconds on Windows, mains power, **one run each**:
+
+| Case | Before | now | Case | Before | now |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `sumsq` | 688 | 829 | `fold` | 331 | 303 |
+| `collatz` | 834 | 891 | `sieve` | 1437 | 746 |
+| `newton` | 577 | 613 | `isort` | 790 | 614 |
+| `fib` | 243 | 190 | `tally` | 306 | 220 |
+| `gcds` | 571 | 517 | `dictionary` | 295 | 220 |
+| `helpers` | 380 | 374 | `rows` | 174 | 126 |
+| `each` | 266 | 217 | `ticks` | 265 | 164 |
+| `eachboth` | 340 | 290 | | | |
+
+* The three loops at the head of the left columns are no dearer. `sumsq` takes 2,954 instructions an iteration against
+  2,933 (Callgrind, as below), and in longer runs of the changed code with the system's allocator and with mimalloc the
+  three took the same time (`sumsq` 4835 and 4685 ms, `collatz` 4973 and 4861, `newton` 3101 and 3034).
+* Instructions of a call in `fib` went from 3,616 to 3,132 (13% fewer) and in `tally` from 9,750 to 7,975 (18% fewer),
+  on Linux, where the allocator differs from Windows'.
+
+## Where loops and calls spend their time
+
+Measured 2026-11-30 at commit `8530baa` on the [loops corpus](benchmarks.md#loops-and-calls) (not at a scale factor).
+
+**Instructions**, counted by Valgrind's Callgrind on a Linux build (Ubuntu 24.04 under WSL, release with debug
+symbols), at smaller sizes than the corpus times, start-up taken off. Counts are not times: waiting for memory is not
+seen. "Per" is what the count is divided by.
+
+| Case | Per | Instructions | Walking the tree | Finding and setting variables | Picking the operator | Copying and dropping values | Setting up calls | Allocating | Writing globals | The operation itself |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sumsq` | iteration | 2,933 | 38% | 25% | 21% | 17% | 0% | 0% | 0% | 0% |
+| `collatz` | inner step | 3,514 | 45% | 15% | 17% | 16% | 0% | 0% | 0% | 7% |
+| `newton` | inner step | 2,178 | 54% | 14% | 13% | 15% | 0% | 1% | 0% | 3% |
+| `fib` | call | 3,616 | 28% | 23% | 9% | 15% | 17% | 8% | 0% | 0% |
+| `gcds` | call | 4,460 | 25% | 21% | 7% | 17% | 17% | 10% | 0% | 3% |
+| `helpers` | call | 6,845 | 29% | 22% | 12% | 18% | 12% | 5% | 0% | 3% |
+| `each` | call | 2,611 | 18% | 9% | 11% | 18% | 23% | 12% | 0% | 8% |
+| `eachboth` | call | 3,274 | 20% | 14% | 8% | 22% | 22% | 10% | 0% | 4% |
+| `fold` | call | 3,464 | 25% | 11% | 8% | 20% | 20% | 9% | 0% | 6% |
+| `sieve` | item written | 4,399 | 21% | 11% | 7% | 13% | 2% | 20% | 0% | 26% |
+| `isort` | item moved | 7,370 | 27% | 13% | 8% | 14% | 4% | 14% | 0% | 20% |
+| `tally` | call | 9,750 | 14% | 33% | 7% | 10% | 6% | 8% | 20% | 2% |
+| `dictionary` | update | 5,367 | 21% | 9% | 10% | 11% | 2% | 17% | 0% | 30% |
+| `rows` | row | 8,053 | 25% | 14% | 9% | 13% | 5% | 15% | 0% | 19% |
+| `ticks` | row | 16,575 | 12% | 14% | 5% | 13% | 7% | 24% | 6% | 20% |
+
+* In loops over single numbers almost nothing is the arithmetic: an iteration of `sumsq` (a comparison, a product and
+  two additions) takes about 2,900 instructions.
+* A read of a global function first compares its name with the names of the built-in verbs and system values: about
+  290 of the 3,600 instructions of a call in `fib`.
+* Each write of a global interns the name `.z.vs`, qualifies the name and looks it up in maps that still use the
+  slower hash function.
+
+**Allocator.** `kix-serve` and the desktop app use mimalloc; the `kix` shell uses the system's. The corpus on Windows,
+mains power, **one run each**, as it is and with mimalloc switched on for `kix` in a copy of the source (milliseconds):
+
+| Case | System | mimalloc | Case | System | mimalloc |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `sumsq` | 688 | 808 | `fold` | 331 | 308 |
+| `collatz` | 834 | 835 | `sieve` | 1437 | 704 |
+| `newton` | 577 | 582 | `isort` | 790 | 600 |
+| `fib` | 243 | 202 | `tally` | 306 | 275 |
+| `gcds` | 571 | 521 | `dictionary` | 295 | 240 |
+| `helpers` | 380 | 371 | `rows` | 174 | 134 |
+| `each` | 266 | 211 | `ticks` | 265 | 174 |
+| `eachboth` | 340 | 299 | | | |
+
+`sumsq` allocates next to nothing, so its difference shows how much single runs vary.
+
 ## Several operators in one pass
 
 Measured 2026-11-29 on mains power: commit `56a3390` and this change, run back to back, **one run each**, on 6 cores.

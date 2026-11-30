@@ -21,6 +21,19 @@ Measured timings and their analysis are in [Benchmark results: scale factor 0.3]
 | **Cluster TPC-H** | `cargo run --release -p kix-control --example tpch_cluster [-- --sf 0.05 --shards 3]` | Runs all 22 TPC-H queries on a multi-shard Arrow Flight cluster and checks equivalence against one node |
 | **Cluster TPC-DS** | `cargo run --release -p kix-control --example tpcds_cluster [-- --sf 0.05 --shards 3]` | Runs all 24 TPC-DS queries on a multi-shard Arrow Flight cluster and checks equivalence against one node |
 
+## Loops and calls
+
+[examples/loops/corpus.q](../examples/loops/corpus.q) holds 15 small q functions that spend their time in the
+interpreter, not in vector operations: loops over single values, recursion and many small calls, `each` and folds of
+functions, and lists, dictionaries, globals and tables changed or read an item at a time. Their answers at small sizes
+are worked out apart from q and checked by `cargo test`, so a change to the way q is run can be tried against them.
+From the root of the repository:
+
+```
+cargo run --release --bin kix -- examples/loops/run.q              # check the answers and time every case
+cargo run --release --bin kix -- examples/loops/run.q -- fib 24    # time one case at a size of your own
+```
+
 ## Schemas, Distribution, and Verification
 
 * **TPC-H (`examples/tpc/h.rs`):** All 8 tables (`region`, `nation`, `supplier`, `part`, `partsupp`, `customer`,

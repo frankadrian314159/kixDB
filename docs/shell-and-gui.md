@@ -4,18 +4,25 @@
 
 ```
 kix [DATA_DIR | SCRIPT.q] [-D dir] [-p port] [-t ms] [--connect host[:port]] [-U user] [-P password] [-Q expr]...
-    [-i script.q]... [--allow-shell] [-- ARGS]
+    [-i script.q]... [--allow-shell] [--interpret] [-- ARGS]
 ```
 
 Without a data directory the workspace is in memory. `-Q` (also `-q`, `-c`) and `-i` (also `-f`) run an expression or a
 script and exit. `-p` serves the workspace over IPC on the loopback address, without a password, and `-t` sets the
 timer before the script runs, as `\t` does. Input continues over lines while a bracket, brace or string is open.
+Functions run as [compiled code](bytecode-design.md); `--interpret` walks their syntax trees instead, and `.kix.code f`
+shows the instructions of `f`.
 
 At the end of input that is not typed (a pipe, a file, `</dev/null`), `kix` goes on serving while a port is open or the
-timer runs; `\\` and `exit` end it.
+timer runs.
 
-q's `\` commands work (see [language.md](language.md#system-commands)), and `\\` quits. Only what is typed here or in a
-startup script may [set `\p` and `\cd`](ipc.md#shell-commands). `\t 1000` calls `.z.ts` every second; `.z.pi` and
+`\\` and `exit n` end `kix`: nothing after them runs, `.z.exit` is called, the workspace is saved, and the process ends
+with the code `n` (0 for `\\`; `exit` typed alone ends it too). They work from what is typed, from scripts and `-Q`, and
+from the timer while no port is open. Unlike in kdb+, clients cannot end the process: for them, and for the timer while a
+port is open, they signal `'access`. In the desktop app `exit` signals `'nyi` and `\\` does nothing.
+
+q's `\` commands work (see [language.md](language.md#system-commands)). Only what is typed here or in a startup script
+may [set `\p` and `\cd`](ipc.md#shell-commands). `\t 1000` calls `.z.ts` every second; `.z.pi` and
 `.z.exit` take the shell's input and hear it leave ([callbacks](ipc.md#callbacks)). Arguments after `--` are in `.z.x`.
 
 Any other `\` command runs in the system's shell (`\ls`; see [shell commands](ipc.md#shell-commands)), unless the shell

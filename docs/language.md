@@ -116,7 +116,7 @@ debug builds), and a thread of a program that embeds the engine as many as its s
 | running, moving | `sums prds avgs mins maxs deltas ratios differ prev next fills mavg msum mcount mmin mmax mdev ema xbar` |
 | tables | `cols keys meta fkeys xasc xdesc xkey xcol xcols xgroup ungroup insert upsert fby tables views` |
 | strings, casts | `string upper lower trim ltrim rtrim ss ssr vs sv $ md5` |
-| system | `get set value parse eval attr system show getenv setenv ltime gtime -8! -9! -11!` ([logs](storage.md#logs)) |
+| system | `get set value parse eval attr system show exit getenv setenv ltime gtime -8! -9! -11!` ([logs](storage.md#logs)) |
 | files, handles | `hopen hclose hcount hsym hdel key read0 read1 save load rsave rload csv 0: 1: -25! -30! -1 -2 1 2` ([storage.md](storage.md#files-and-tables-on-disk), [ipc.md](ipc.md#sending-to-clients)) |
 | iterators | `each peach over scan prior` (`peach` runs pure functions across threads) |
 
@@ -181,7 +181,7 @@ workspace), `\p` the port (`\p 5010` opens one in `kix`, `\p 0` closes it; setti
 weeks start on (0 Saturday; 2, Monday, at first) and `\z` how `"D"$` reads `06/01/2010` (0, month first, at first; 1,
 day first). `\S`, `\W` and `\z` hold for the whole workspace and are not saved with it. Until `\S n` is given, `?`
 draws differently on every run (`\S` then shows `0Ni`); with a seed its draws repeat, though they are not kdb+'s, and
-guids differ still. Any other `\` command, and `system` of it, runs in the operating system's shell
+guids differ still. `\\` ends `kix`, as [`exit`](shell-and-gui.md#kix) does. Any other `\` command, and `system` of it, runs in the operating system's shell
 where that is allowed ([shell commands](ipc.md#shell-commands)).
 
 ## Printing

@@ -102,11 +102,28 @@ impl Server {
         self.shared.host.shell.store(allow, Ordering::SeqCst);
     }
 
+    /// Run functions by walking their syntax trees (or, `false`, as compiled code, which is the way at first).
+    pub fn interpret_only(&self, interpret: bool) {
+        self.shared.host.interpret.store(interpret, Ordering::SeqCst);
+    }
+
     /// Let `\p` open ports: `open` is given the number of one, or 0 to close what it opened.
     pub fn when_asked_to_listen(&self, open: impl Fn(Server, u16) -> KResult<()> + Send + Sync + 'static) {
         let server = Arc::downgrade(&self.shared);
         let opener = move |port| server.upgrade().map_or(Ok(()), |shared| open(Server { shared }, port));
         let _ = self.shared.host.opener.set(engine::Opener(Box::new(opener)));
+    }
+
+    /// Let q end the process (`exit`, `\\`). `quit` is given the exit code when the timer's function asks for it; what a
+    /// connection asks for is the program's to find with `Connection::quit_asked`.
+    pub fn when_asked_to_quit(&self, quit: impl Fn(Server, i32) + Send + Sync + 'static) {
+        let server = Arc::downgrade(&self.shared);
+        let quitter = move |code| {
+            if let Some(shared) = server.upgrade() {
+                quit(Server { shared }, code)
+            }
+        };
+        let _ = self.shared.host.quitter.set(engine::Quitter(Box::new(quitter)));
     }
 
     /// Whether a port is open or the timer runs, so that the process has something left to do.
@@ -315,6 +332,11 @@ impl Connection {
     pub fn at_console(mut self) -> Self {
         self.session.console = true;
         self
+    }
+
+    /// The exit code that q has asked the process to end with (`exit`, `\\`), if it has; asked once.
+    pub fn quit_asked(&mut self) -> Option<i32> {
+        self.session.quit.take()
     }
 
     /// The server whose workspace the connection works on.

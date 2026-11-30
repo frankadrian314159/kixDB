@@ -1,7 +1,7 @@
 //! Typed loops for verbs that would otherwise make an atom of every item. Each gives `None` for operands that it has no
 //! loop for, and the item-by-item way then serves: the two give the same results.
 use crate::bools::Bools;
-use crate::engine::ops::zip;
+use crate::engine::ops::{divided, zip};
 use crate::engine::par;
 use crate::sym::SymId;
 use crate::types::*;
@@ -153,13 +153,7 @@ pub fn div_mod(a: &ColVec, b: &ColVec, div: bool) -> Option<K> {
         return None;
     }
     let (x, y) = (a.as_i64_vec()?, b.as_i64_vec()?);
-    let out = zip(&x, &y, |&x, &y| {
-        if x == NULL_LONG || y == NULL_LONG || y == 0 {
-            return NULL_LONG;
-        }
-        let q = x.wrapping_div(y) - i64::from(x.wrapping_rem(y) != 0 && (x < 0) != (y < 0));
-        if div { q } else { x.wrapping_sub(y.wrapping_mul(q)) }
-    });
+    let out = zip(&x, &y, |&x, &y| divided(x, y, div));
     // (a date or month reduced is an int, but a long where it is null: such a list is mixed)
     if !div && matches!(a, ColVec::Date(..) | ColVec::Month(..)) {
         return (!out.contains(&NULL_LONG)).then(|| int(par::map(&out, |&n| n as i32)));

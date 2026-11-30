@@ -2716,6 +2716,16 @@ fn div_mod_op(lhs: &K, rhs: &K, div: bool) -> KResult<K> {
     }
 }
 
+/// `x div y` or (`!div`) `x mod y` of longs: null for a null, and for a divisor of 0.
+#[inline]
+pub(crate) fn divided(x: i64, y: i64, div: bool) -> i64 {
+    if x == NULL_LONG || y == NULL_LONG || y == 0 {
+        return NULL_LONG;
+    }
+    let q = x.wrapping_div(y) - i64::from(x.wrapping_rem(y) != 0 && (x < 0) != (y < 0));
+    if div { q } else { x.wrapping_sub(y.wrapping_mul(q)) }
+}
+
 /// `a div b` (the quotient rounded down) or `a mod b` (what is left, with the sign of `b`).
 pub(crate) fn div_mod(a: &K, b: &K, div: bool) -> KResult<K> {
     if matches!(a, K::Float(_) | K::Real(_)) || matches!(b, K::Float(_) | K::Real(_)) {
@@ -2728,11 +2738,10 @@ pub(crate) fn div_mod(a: &K, b: &K, div: bool) -> KResult<K> {
         });
     }
     let (x, y) = (a.as_i64()?, b.as_i64()?);
-    if x == NULL_LONG || y == NULL_LONG || y == 0 {
+    let r = divided(x, y, div);
+    if r == NULL_LONG {
         return Ok(whole(NULL_LONG, a, b));
     }
-    let q = x.wrapping_div(y) - i64::from(x.wrapping_rem(y) != 0 && (x < 0) != (y < 0));
-    let r = if div { q } else { x.wrapping_sub(y.wrapping_mul(q)) };
     // (a time of day divided or reduced stays one)
     Ok(match (div, a) {
         (false, K::Date(_) | K::Month(_)) => K::Int(r as i32),
