@@ -4,12 +4,14 @@
 
 ```
 kix [DATA_DIR | SCRIPT.q] [-D dir] [-p port] [-t ms] [--connect host[:port]] [-U user] [-P password] [-Q expr]...
-    [-i script.q]... [--allow-shell] [-- ARGS]
+    [-i script.q]... [--allow-shell] [--interpret] [-- ARGS]
 ```
 
 Without a data directory the workspace is in memory. `-Q` (also `-q`, `-c`) and `-i` (also `-f`) run an expression or a
 script and exit. `-p` serves the workspace over IPC on the loopback address, without a password, and `-t` sets the
 timer before the script runs, as `\t` does. Input continues over lines while a bracket, brace or string is open.
+Functions run as [compiled code](bytecode-design.md); `--interpret` walks their syntax trees instead, and `.kix.code f`
+shows the instructions of `f`.
 
 At the end of input that is not typed (a pipe, a file, `</dev/null`), `kix` goes on serving while a port is open or the
 timer runs.

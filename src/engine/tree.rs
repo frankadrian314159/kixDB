@@ -67,7 +67,7 @@ pub fn func_of(e: &Expr, ns: &str) -> Option<Func> {
         Expr::Lit(K::Func(f)) => Some(f.clone()),
         Expr::Var(s) if is_builtin_verb(resolve(*s)) => Some(Func::Prim(*s)),
         Expr::Adverb { kind, func } => Some(Func::Adverb { kind: *kind, inner: Box::new(func_of(func, ns)?) }),
-        Expr::Lambda { params, implicit, body, source } => Some(Func::Lambda(Arc::new(Lambda {
+        Expr::Lambda { params, implicit, body, source } => Some(Func::Lambda(Arc::new(Lambda { code: Default::default(),
             params: params.clone(),
             implicit: *implicit,
             body: body.clone(),

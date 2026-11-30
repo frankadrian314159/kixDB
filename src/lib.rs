@@ -102,6 +102,11 @@ impl Server {
         self.shared.host.shell.store(allow, Ordering::SeqCst);
     }
 
+    /// Run functions by walking their syntax trees (or, `false`, as compiled code, which is the way at first).
+    pub fn interpret_only(&self, interpret: bool) {
+        self.shared.host.interpret.store(interpret, Ordering::SeqCst);
+    }
+
     /// Let `\p` open ports: `open` is given the number of one, or 0 to close what it opened.
     pub fn when_asked_to_listen(&self, open: impl Fn(Server, u16) -> KResult<()> + Send + Sync + 'static) {
         let server = Arc::downgrade(&self.shared);

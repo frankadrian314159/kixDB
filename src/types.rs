@@ -1462,6 +1462,8 @@ pub struct Lambda {
     pub body: Vec<Expr>,
     pub source: String,
     pub ns: String,
+    #[serde(skip)]
+    pub(crate) code: crate::engine::Compiled,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -9,6 +9,7 @@
 //! other types.
 use super::{atoms, par, Engine, StepErr};
 use crate::ast::Expr;
+use crate::error::KResult;
 use crate::sym::resolve;
 use crate::types::*;
 use rayon::prelude::*;
@@ -29,7 +30,7 @@ pub(super) enum Op {
     Divide,
 }
 
-fn op(name: &str) -> Option<Op> {
+pub(super) fn op(name: &str) -> Option<Op> {
     Some(match name {
         "+" => Op::Add,
         "-" => Op::Subtract,
@@ -45,7 +46,7 @@ pub(super) fn together(name: &str, lhs: &Expr, rhs: &Expr) -> Option<Op> {
 }
 
 /// A list of floats yet to be worked out.
-enum Node {
+pub(super) enum Node {
     Column(Arc<Vec<f64>>),
     Number(f64),
     Apply(Op, Box<(Node, Node)>),
@@ -98,7 +99,7 @@ fn join((left, right): &(Node, Node), start: usize, out: &mut [f64], f: impl Fn(
 }
 
 /// What an argument of a verb is: a value, or a list yet to be worked out, with its length and number of verbs.
-enum Term {
+pub(super) enum Term {
     Value(K),
     Later(Node, usize, usize),
 }
@@ -139,7 +140,7 @@ impl Term {
         }
     }
 
-    fn value(self) -> K {
+    pub fn value(self) -> K {
         match self {
             Term::Value(value) => value,
             Term::Later(node, len, _) => {
@@ -158,8 +159,14 @@ impl Engine<'_> {
     }
 
     fn arithmetic(&mut self, op: Op, name: &str, lhs: &Expr, rhs: &Expr) -> Result<Term, StepErr> {
-        let right = self.term(rhs)?.with_room();
-        let left = self.term(lhs)?.with_room();
+        let right = self.term(rhs)?;
+        let left = self.term(lhs)?;
+        Ok(self.combine(op, name, left, right)?)
+    }
+
+    /// `left name right`, where the verb `name` is `op`: noted for later where it can be, and else applied.
+    pub(super) fn combine(&mut self, op: Op, name: &str, left: Term, right: Term) -> KResult<Term> {
+        let (right, left) = (right.with_room(), left.with_room());
         // (numbers, as in a loop, are seen to at once)
         if let (Term::Value(x), Term::Value(y)) = (&left, &right) {
             if let Some(done) = atoms::binary(name, x, y) {

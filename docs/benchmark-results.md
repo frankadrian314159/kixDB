@@ -1,5 +1,35 @@
 # Benchmark results: scale factor 0.3
 
+## Functions as compiled code
+
+Measured 2026-11-30 on the [loops corpus](benchmarks.md#loops-and-calls): commit `8605229`, and functions compiled to
+[bytecode](bytecode-design.md) (stages 1 and 2). Windows, mains power, run back to back, **one run each**,
+milliseconds:
+
+| Case | Before | now | Times faster |
+| --- | ---: | ---: | ---: |
+| `sumsq` | 767 | 129 | 5.9 |
+| `collatz` | 861 | 267 | 3.2 |
+| `newton` | 569 | 166 | 3.4 |
+| `helpers` | 334 | 164 | 2.0 |
+| `sieve` | 711 | 414 | 1.7 |
+| `rows` | 123 | 77 | 1.6 |
+| `gcds` | 468 | 304 | 1.5 |
+| `isort` | 576 | 384 | 1.5 |
+| `eachboth` | 306 | 207 | 1.5 |
+| `fold` | 293 | 191 | 1.5 |
+| `dictionary` | 214 | 142 | 1.5 |
+| `fib` | 190 | 132 | 1.4 |
+| `each` | 211 | 160 | 1.3 |
+| `ticks` | 162 | 140 | 1.2 |
+| `tally` | 215 | 198 | 1.1 |
+
+* Cases that are mostly calls, or writes of globals, gain least: calls go the same way as before.
+* Float arithmetic on 10,000,000 items inside a function takes as long as before (30 runs of `(x*y)+z-x`: 446 and
+  441 ms; of `sum x*(1-y)*1+z`: 497 and 490 ms).
+* The tree walker, which `--interpret` selects, takes 2% to 4% more instructions than before (Callgrind, Linux), as it
+  now reaches locals through an interface that compiled code shares.
+
 ## Allocator, global reads and global writes
 
 Measured 2026-11-30 on the [loops corpus](benchmarks.md#loops-and-calls): commit `8530baa` and this change, which acts

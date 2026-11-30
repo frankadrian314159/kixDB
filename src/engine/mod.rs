@@ -2,10 +2,12 @@
 //! protected evaluation (`@[f;x;h]` / `.[f;args;h]`), views (`::`), and system commands (`\...`).
 mod amend;
 mod atoms;
+mod compile;
 pub mod joins;
 pub mod builtins;
 mod dotz;
 mod enums;
+mod frame;
 mod fuse;
 pub mod files;
 mod hdb;
@@ -20,10 +22,13 @@ pub mod rows;
 mod shell;
 pub mod writes;
 pub mod tree;
+mod vm;
 mod typed;
 mod windows;
 
 use crate::ast::Expr;
+pub(crate) use compile::Compiled;
+pub(crate) use frame::Frame;
 use crate::error::{KError, KResult};
 use crate::parser::{is_unary_keyword, names_builtin, parse_script};
 use crate::persist::{LogOp, Persist, Replicator};
@@ -189,6 +194,9 @@ pub struct Host {
     pub opener: OnceLock<Opener>,
     /// How q ends the process, in one that lets it.
     pub quitter: OnceLock<Quitter>,
+    /// Set (`kix --interpret`, or `KIX_INTERPRET` in the environment) to run functions by walking their syntax trees,
+    /// not as compiled code.
+    pub interpret: AtomicBool,
     /// The directory that `\cd` chose, from which relative paths are then taken.
     pub cwd: Mutex<Option<PathBuf>>,
     /// `\W` and `\z`.
@@ -233,7 +241,7 @@ impl Default for Workspace {
 impl Workspace {
     pub fn new() -> Self {
         Self {
-            host: Arc::default(),
+            host: Arc::new(Host { interpret: AtomicBool::new(std::env::var_os("KIX_INTERPRET").is_some()), ..Host::default() }),
             vars: Shared::default(),
             views: Shared::default(),
             dist: Shared::default(),
@@ -350,9 +358,6 @@ pub enum Write {
     Change(crate::delta::Changes),
 }
 
-/// The locals of a call.
-pub(crate) type Frame = foldhash::HashMap<SymId, K>;
-
 pub struct Engine<'a> {
     pub ws: &'a mut Workspace,
     pub session: &'a mut SessionState,
@@ -450,6 +455,56 @@ impl<'a> Engine<'a> {
         }
         self.session.quit = Some(code);
         Err(KError::new("exit", "the process is ending"))
+    }
+
+    /// `name : rhs`, `name :: rhs` (`global`) or `name op: rhs`; gives the value that `name` then has.
+    fn assign(&mut self, name: SymId, global: bool, op: Option<SymId>, rhs: K) -> KResult<K> {
+        // (`n+:1` in a function changes the global `n`, unless the function has a local of that name; a name with a
+        // namespace, as `.u.w`, is always a global's)
+        let global = global || resolve(name).starts_with('.') || op.is_some() && self.global_to_change(name).is_some();
+        if op.is_some_and(|op| resolve(op) == ",") {
+            if let Some(value) = self.append_where_it_is(name, global, &rhs)? {
+                return Ok(value);
+            }
+        }
+        let final_val = match op {
+            Some(op) => {
+                let cur = self.get_var(name)?;
+                match (resolve(op), &cur, &rhs) {
+                    // what is added to an enumeration is enumerated first
+                    (",", K::Vector(ColVec::Enum(tag, _)), more) => {
+                        let more = self.enumerate(*tag, more)?;
+                        self.eval_binary_dispatch(",", &cur, &more)?
+                    }
+                    (",", K::Vector(list), more) if !list.is_list() && more.type_num().abs() != list.type_num() && more.count() > 0 => {
+                        return Err(KError::ty("what is added must have the type of the list"));
+                    }
+                    (",", K::Table(_), _) => self.append_to_table(&cur, &rhs, false)?.0,
+                    (op, ..) => self.eval_binary_dispatch(op, &cur, &rhs)?,
+                }
+            }
+            None => rhs,
+        };
+        match self.locals.last_mut().filter(|f| !global || f.contains_key(&name)) {
+            Some(frame) => frame.insert(name, final_val.clone()),
+            None => self.set_global(name, final_val.clone())?,
+        }
+        Ok(final_val)
+    }
+
+    /// `name[indices] : rhs`, or `name[indices] op: rhs`.
+    fn index_assign(&mut self, name: SymId, indices: &[Option<K>], op: Option<SymId>, rhs: &K) -> KResult<()> {
+        if self.amend_where_it_is(name, indices, op, rhs)? {
+            return Ok(());
+        }
+        let is_local = self.locals.last().is_some_and(|f| f.contains_key(&name));
+        let target = self.get_var(name)?;
+        let target = self.amend_in_place(target, indices, op, rhs)?;
+        match self.locals.last_mut().filter(|_| is_local) {
+            Some(frame) => frame.insert(name, target),
+            None => self.set_global(name, target)?,
+        }
+        Ok(())
     }
 
     pub fn eval_stmts(&mut self, stmts: &[Expr]) -> KResult<K> {
@@ -1035,13 +1090,19 @@ impl<'a> Engine<'a> {
         result
     }
 
-    fn step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+    /// Signal that nothing more is to be evaluated, if the request has been cancelled or the process is ending.
+    fn halted(&self) -> KResult<()> {
         if self.session.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(KError::new("stop", "the request was cancelled").into());
+            return Err(KError::new("stop", "the request was cancelled"));
         }
         if self.session.quit.is_some() {
-            return Err(KError::new("exit", "the process is ending").into());
+            return Err(KError::new("exit", "the process is ending"));
         }
+        Ok(())
+    }
+
+    fn step(&mut self, expr: &Expr) -> Result<K, StepErr> {
+        self.halted()?;
         match expr {
             Expr::Nop => Ok(K::Null),
             Expr::Lit(k) => Ok(k.clone()),
@@ -1089,6 +1150,7 @@ impl<'a> Engine<'a> {
                 body: body.clone(),
                 source: source.clone(),
                 ns: self.session.current_ns.clone(),
+                code: Default::default(),
             })))),
 
             Expr::Adverb { kind, func } => {
@@ -1258,38 +1320,7 @@ impl<'a> Engine<'a> {
                 }
 
                 let rhs = self.eval_step(val)?;
-                // (`n+:1` in a function changes the global `n`, unless the function has a local of that name; a name with a
-                // namespace, as `.u.w`, is always a global's)
-                let global = *global || resolve(*name).starts_with('.') || op.is_some() && self.global_to_change(*name).is_some();
-                if op.is_some_and(|op| resolve(op) == ",") {
-                    if let Some(value) = self.append_where_it_is(*name, global, &rhs)? {
-                        return Ok(value);
-                    }
-                }
-                let final_val = if let Some(op_sym) = op {
-                    let cur = self.get_var(*name)?;
-                    match (resolve(*op_sym), &cur, &rhs) {
-                        // what is added to an enumeration is enumerated first
-                        (",", K::Vector(ColVec::Enum(tag, _)), more) => {
-                            let more = self.enumerate(*tag, more)?;
-                            self.eval_binary_dispatch(",", &cur, &more)?
-                        }
-                        (",", K::Vector(list), more) if !list.is_list() && more.type_num().abs() != list.type_num() && more.count() > 0 => {
-                            return Err(KError::ty("what is added must have the type of the list").into());
-                        }
-                        (",", K::Table(_), _) => self.append_to_table(&cur, &rhs, false)?.0,
-                        (op, ..) => self.eval_binary_dispatch(op, &cur, &rhs)?,
-                    }
-                } else {
-                    rhs
-                };
-
-                if self.locals.last().is_some_and(|f| !global || f.contains_key(name)) {
-                    self.locals.last_mut().unwrap().insert(*name, final_val.clone());
-                } else {
-                    self.set_global(*name, final_val.clone())?;
-                }
-                Ok(final_val)
+                Ok(self.assign(*name, *global, *op, rhs)?)
             }
 
             Expr::IndexAssign { name, indices, op, val } => {
@@ -1300,17 +1331,7 @@ impl<'a> Engine<'a> {
                         idx_vals[i] = Some(self.eval_step(e)?);
                     }
                 }
-                if self.amend_where_it_is(*name, &idx_vals, *op, &rhs)? {
-                    return Ok(K::Null);
-                }
-                let is_local = self.locals.last().is_some_and(|f| f.contains_key(name));
-                let mut target = self.get_var(*name)?;
-                target = self.amend_in_place(target, &idx_vals, *op, &rhs)?;
-                if is_local {
-                    self.locals.last_mut().unwrap().insert(*name, target);
-                } else {
-                    self.set_global(*name, target)?;
-                }
+                self.index_assign(*name, &idx_vals, *op, &rhs)?;
                 Ok(K::Null)
             }
 
@@ -1871,29 +1892,26 @@ impl<'a> Engine<'a> {
                 vals.len()
             )));
         }
+        // (a call that gives fewer values than there are parameters leaves some unset, which the walker sees to)
+        let compiled = !self.ws.host.interpret.load(Ordering::Relaxed) && vals.len() >= lam.params.len();
+        let code = if compiled { lam.code.of(lam) } else { None };
         let mut frame = self.spare.pop().unwrap_or_default();
-        for (p, v) in lam.params.iter().zip(vals.iter()) {
-            frame.insert(*p, v.clone());
+        match &code {
+            Some(code) => {
+                frame.names = Some(code.names.clone());
+                frame.registers.extend(lam.params.iter().zip(vals).map(|(_, v)| Some(v.clone())));
+                frame.registers.resize_with(code.registers, || None);
+            }
+            None => lam.params.iter().zip(vals).for_each(|(p, v)| frame.insert(*p, v.clone())),
         }
         let saved_ns = std::mem::replace(&mut self.session.current_ns, lam.ns.clone());
         let saved_tscope = std::mem::take(&mut self.table_scopes);
         self.locals.push(frame);
 
-        let mut last = K::Null;
-        let mut err: Option<KError> = None;
-        for expr in &lam.body {
-            match self.eval_step(expr) {
-                Ok(v) => last = v,
-                Err(StepErr::Ret(r)) => {
-                    last = r.0;
-                    break;
-                }
-                Err(StepErr::Err(e)) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
+        let result = match code {
+            Some(code) => self.run(&code),
+            None => self.walk(&lam.body),
+        };
 
         if let Some(mut frame) = self.locals.pop() {
             frame.clear();
@@ -1901,10 +1919,20 @@ impl<'a> Engine<'a> {
         }
         self.table_scopes = saved_tscope;
         self.session.current_ns = saved_ns;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(last),
+        result
+    }
+
+    /// The statements of a function's body, as the tree walker evaluates them: gives the value of the last.
+    fn walk(&mut self, body: &[Expr]) -> KResult<K> {
+        let mut last = K::Null;
+        for expr in body {
+            match self.eval_step(expr) {
+                Ok(v) => last = v,
+                Err(StepErr::Ret(r)) => return Ok(r.0),
+                Err(StepErr::Err(e)) => return Err(e),
+            }
         }
+        Ok(last)
     }
 
     /// Evaluate `f peach rhs` across Rayon worker threads when `f` is pure and `rhs` is a vector or dictionary.

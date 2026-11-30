@@ -43,12 +43,13 @@ Dot commands:
   .checkpoint                fold WAL into an atomic snapshot now
   .help                      show this help";
 
-const USAGE: &str = "usage: kix [DATA_DIR | SCRIPT.q] [-D dir] [-p port] [-t ms] [--connect host[:port]] [-U user -P pass] [-Q expr]... [-i script.q]... [--allow-shell] [-- ARGS]
+const USAGE: &str = "usage: kix [DATA_DIR | SCRIPT.q] [-D dir] [-p port] [-t ms] [--connect host[:port]] [-U user -P pass] [-Q expr]... [-i script.q]... [--allow-shell] [--interpret] [-- ARGS]
 
 Without a data directory the workspace lives in memory only. Passing a .q file loads it before entering the REPL
 (or exits if -Q/-q is also given). --connect attaches the shell to a remote kix-serve / kix-cluster over kdb+ IPC.
 Arguments after -- are the script's own, in .z.x.
-Shell commands (\\ls) run unless the shell listens for clients (-p, \\p), which then needs --allow-shell.";
+Shell commands (\\ls) run unless the shell listens for clients (-p, \\p), which then needs --allow-shell.
+--interpret runs functions by walking their syntax trees instead of as compiled code.";
 
 enum Target {
     Local {
@@ -85,6 +86,7 @@ fn shell() -> ExitCode {
     let mut user = String::from("admin");
     let mut pass = String::new();
     let mut allow_shell = false;
+    let mut interpret = false;
     let opts = StorageOptions::default();
 
     let bad = |m: &str| {
@@ -96,6 +98,7 @@ fn shell() -> ExitCode {
         match a.as_str() {
             "--" => break,
             "--allow-shell" => allow_shell = true,
+            "--interpret" => interpret = true,
             "-h" | "--help" | "-?" => {
                 println!("{USAGE}\n\n{HELP}");
                 return ExitCode::SUCCESS;
@@ -169,6 +172,9 @@ fn shell() -> ExitCode {
             None => Server::new(),
         };
         server.allow_shell_commands(true);
+        if interpret {
+            server.interpret_only(true);
+        }
         server.when_asked_to_quit(|server, code| quit(&server, &mut server.connect_internal().at_console(), code));
         let listener = Arc::new(Mutex::new(None));
         let held = Arc::downgrade(&listener);
