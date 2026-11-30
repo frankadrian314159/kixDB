@@ -29,6 +29,8 @@ The scripts of kdb+'s standard tick system (tickerplant, real-time and historica
 Shell commands (`\ls`, `system "ls"`) run in a shell that serves no clients; a server runs them only with
 `--allow-shell`, as [any client then can run programs](docs/ipc.md#shell-commands).
 
+Functions run as [compiled code](docs/bytecode-design.md).
+
 As a library:
 
 ```rust
@@ -73,8 +75,8 @@ over [mutual TLS](docs/distributed.md#security), unless started with
 `cargo build` and `cargo test` at the root cover the single-node package only; add `--workspace` for the cluster.
 
 Building needs a C compiler (on Windows, the Visual Studio build tools) for the [mimalloc](https://crates.io/crates/mimalloc)
-memory allocator, which the servers and the desktop app use because the engine runs markedly faster with it. `--no-default-features` leaves
-it out of `kix-serve` and `kix-gui`; the cluster's programs always use it.
+memory allocator, which the shell, the servers and the desktop app use because the engine runs markedly faster with it.
+`--no-default-features` leaves it out of `kix`, `kix-serve` and `kix-gui`; the cluster's programs always use it.
 
 ## Documentation
 
