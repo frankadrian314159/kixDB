@@ -169,6 +169,7 @@ fn shell() -> ExitCode {
             None => Server::new(),
         };
         server.allow_shell_commands(true);
+        server.when_asked_to_quit(|server, code| quit(&server, &mut server.connect_internal().at_console(), code));
         let listener = Arc::new(Mutex::new(None));
         let held = Arc::downgrade(&listener);
         server.when_asked_to_listen(move |server, port| {
@@ -234,6 +235,16 @@ fn shell() -> ExitCode {
     }
     sh.leave(0);
     ExitCode::SUCCESS
+}
+
+/// End the process as q asked, having called `.z.exit` and saved the workspace.
+fn quit(server: &Server, conn: &mut Connection, code: i32) -> ! {
+    conn.leaving(code);
+    if let Err(e) = server.checkpoint() {
+        eprintln!("{e}");
+    }
+    let _ = io::stdout().flush();
+    std::process::exit(code)
 }
 
 fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -324,13 +335,24 @@ impl Shell {
         }
     }
 
+    /// End the process if what has just run asked for that.
+    fn quit_if_asked(&mut self) {
+        if let Target::Local { conn, server, .. } = &mut self.target {
+            if let Some(code) = conn.quit_asked() {
+                quit(server, conn, code);
+            }
+        }
+    }
+
     /// Whether `.z.pi` took what was typed. (System commands never go to it, so `\\x .z.pi` can remove it.)
     fn input_callback(&mut self, code: &str) -> bool {
         let Target::Local { conn, .. } = &mut self.target else { return false };
         if code.trim_start().starts_with('\\') {
             return false;
         }
-        match conn.console_input(code) {
+        let answer = conn.console_input(code);
+        self.quit_if_asked();
+        match answer {
             None => return false,
             Some(Ok(K::Null)) => {}
             Some(Ok(value)) => println!("{}", kixdb::display::console(&value)),
@@ -345,6 +367,7 @@ impl Shell {
             Target::Local { conn, .. } => {
                 let res = conn.execute(code);
                 self.show_batch(&res);
+                self.quit_if_asked();
             }
             Target::Remote { client, .. } => match client.query_str(code) {
                 Ok(K::Null) => {}

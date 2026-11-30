@@ -109,6 +109,18 @@ impl Server {
         let _ = self.shared.host.opener.set(engine::Opener(Box::new(opener)));
     }
 
+    /// Let q end the process (`exit`, `\\`). `quit` is given the exit code when the timer's function asks for it; what a
+    /// connection asks for is the program's to find with `Connection::quit_asked`.
+    pub fn when_asked_to_quit(&self, quit: impl Fn(Server, i32) + Send + Sync + 'static) {
+        let server = Arc::downgrade(&self.shared);
+        let quitter = move |code| {
+            if let Some(shared) = server.upgrade() {
+                quit(Server { shared }, code)
+            }
+        };
+        let _ = self.shared.host.quitter.set(engine::Quitter(Box::new(quitter)));
+    }
+
     /// Whether a port is open or the timer runs, so that the process has something left to do.
     pub fn is_serving(&self) -> bool {
         self.shared.host.port.load(Ordering::SeqCst) != 0 || self.shared.host.timer_ms.load(Ordering::SeqCst) != 0
@@ -315,6 +327,11 @@ impl Connection {
     pub fn at_console(mut self) -> Self {
         self.session.console = true;
         self
+    }
+
+    /// The exit code that q has asked the process to end with (`exit`, `\\`), if it has; asked once.
+    pub fn quit_asked(&mut self) -> Option<i32> {
+        self.session.quit.take()
     }
 
     /// The server whose workspace the connection works on.

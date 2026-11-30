@@ -65,7 +65,10 @@ impl Connection {
     /// A callback whose result is not wanted: an error is printed.
     fn notify(&mut self, name: &str, args: &[K]) {
         if let Some(Err(e)) = self.callback(name, args) {
-            eprintln!("'{} in {name}: {e}", e.signal);
+            // (one that asks for the process to end has not failed)
+            if self.session.quit.is_none() {
+                eprintln!("'{} in {name}: {e}", e.signal);
+            }
         }
     }
 
@@ -190,6 +193,9 @@ impl Server {
                 if let Some((ms, due)) = next.filter(|n| n.1 <= now) {
                     if let Ok(time) = conn.eval(".z.p") {
                         conn.notify(".z.ts", &[time]);
+                    }
+                    if let (Some(code), Some(quitter)) = (conn.quit_asked(), host.quitter.get()) {
+                        (quitter.0)(code);
                     }
                     // (intervals missed while the call ran are not made up)
                     next = Some((ms, (due + Duration::from_millis(ms)).max(Instant::now())));

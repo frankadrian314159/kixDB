@@ -160,6 +160,16 @@ impl std::fmt::Debug for Opener {
     }
 }
 
+/// Ends the process with the exit code it is given, as `exit` and `\\` ask, when they are asked by what the process
+/// runs between statements.
+pub struct Quitter(pub Box<dyn Fn(i32) + Send + Sync>);
+
+impl std::fmt::Debug for Quitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quitter")
+    }
+}
+
 /// What a workspace shares with the processes that serve it, and with its copies.
 #[derive(Debug, Default)]
 pub struct Host {
@@ -177,6 +187,8 @@ pub struct Host {
     pub port: AtomicU16,
     /// How `\p` opens a port, in a process that can.
     pub opener: OnceLock<Opener>,
+    /// How q ends the process, in one that lets it.
+    pub quitter: OnceLock<Quitter>,
     /// The directory that `\cd` chose, from which relative paths are then taken.
     pub cwd: Mutex<Option<PathBuf>>,
     /// `\W` and `\z`.
@@ -295,6 +307,9 @@ pub struct SessionState {
     pub console: bool,
     /// Set (from any thread) to stop what the session is evaluating before its next step, with `'stop`.
     pub cancel: Arc<AtomicBool>,
+    /// The exit code that q asked the process to end with (`exit`, `\\`): nothing more is evaluated until the program
+    /// that holds the session has taken it.
+    pub quit: Option<i32>,
 }
 
 impl SessionState {
@@ -308,6 +323,7 @@ impl SessionState {
             deferred: None,
             console: false,
             cancel: Arc::default(),
+            quit: None,
         }
     }
 }
@@ -423,6 +439,19 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// `exit code` and `\\`: nothing more is evaluated, and the program that holds the session ends the process.
+    fn quit(&mut self, code: i32) -> KResult<K> {
+        // (as with `\p`, not for clients; nor, while a port is open, for what they may leave the process to run)
+        if self.session.client.is_some() || !self.session.console && self.ws.host.port.load(Ordering::SeqCst) != 0 {
+            return Err(KError::new("access", "ending the process is not for clients, nor for what they may leave it to run"));
+        }
+        if self.ws.host.quitter.get().is_none() {
+            return Err(KError::nyi("ending this program from q"));
+        }
+        self.session.quit = Some(code);
+        Err(KError::new("exit", "the process is ending"))
+    }
+
     pub fn eval_stmts(&mut self, stmts: &[Expr]) -> KResult<K> {
         let mut last = K::Null;
         for s in stmts {
@@ -451,6 +480,9 @@ impl<'a> Engine<'a> {
         for (i, s) in stmts.iter().enumerate() {
             let result = self.eval_expr(s);
             events.append(&mut self.messages);
+            if self.session.quit.is_some() {
+                break;
+            }
             match result {
                 Ok(val) => {
                     // kdb+ prints nothing for a top-level assignment, nor for a line that ends with a semicolon (which
@@ -1007,6 +1039,9 @@ impl<'a> Engine<'a> {
         if self.session.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(KError::new("stop", "the request was cancelled").into());
         }
+        if self.session.quit.is_some() {
+            return Err(KError::new("exit", "the process is ending").into());
+        }
         match expr {
             Expr::Nop => Ok(K::Null),
             Expr::Lit(k) => Ok(k.clone()),
@@ -1452,6 +1487,7 @@ impl<'a> Engine<'a> {
         }
         let x = &*ops::unary_given(name, x);
         match name {
+            "exit" => self.quit(i32::try_from(x.as_i64()?).map_err(|_| KError::domain("exit takes a small whole number"))?),
             "tables" => {
                 // the tables of the namespace named, else of the current one
                 let namespace = match x {
@@ -2779,7 +2815,9 @@ impl<'a> Engine<'a> {
                 crate::display::apply(*held);
                 Ok(K::Null)
             }
-            "\\" => Ok(K::Null),
+            // (in a program that q cannot end, such as one that embeds the engine, `\\` does nothing)
+            "\\" if self.ws.host.quitter.get().is_none() => Ok(K::Null),
+            "\\" => self.quit(0),
             "cd" if arg.is_empty() => Ok(K::string(&self.directory()?.to_string_lossy())),
             // (setting them acts on the whole process: not for clients, nor for what they leave the process to run)
             "cd" | "p" if !arg.is_empty() && !self.session.console => {

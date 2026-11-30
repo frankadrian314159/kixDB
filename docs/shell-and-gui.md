@@ -12,10 +12,15 @@ script and exit. `-p` serves the workspace over IPC on the loopback address, wit
 timer before the script runs, as `\t` does. Input continues over lines while a bracket, brace or string is open.
 
 At the end of input that is not typed (a pipe, a file, `</dev/null`), `kix` goes on serving while a port is open or the
-timer runs; `\\` and `exit` end it.
+timer runs.
 
-q's `\` commands work (see [language.md](language.md#system-commands)), and `\\` quits. Only what is typed here or in a
-startup script may [set `\p` and `\cd`](ipc.md#shell-commands). `\t 1000` calls `.z.ts` every second; `.z.pi` and
+`\\` and `exit n` end `kix`: nothing after them runs, `.z.exit` is called, the workspace is saved, and the process ends
+with the code `n` (0 for `\\`; `exit` typed alone ends it too). They work from what is typed, from scripts and `-Q`, and
+from the timer while no port is open. Unlike in kdb+, clients cannot end the process: for them, and for the timer while a
+port is open, they signal `'access`. In the desktop app `exit` signals `'nyi` and `\\` does nothing.
+
+q's `\` commands work (see [language.md](language.md#system-commands)). Only what is typed here or in a startup script
+may [set `\p` and `\cd`](ipc.md#shell-commands). `\t 1000` calls `.z.ts` every second; `.z.pi` and
 `.z.exit` take the shell's input and hear it leave ([callbacks](ipc.md#callbacks)). Arguments after `--` are in `.z.x`.
 
 Any other `\` command runs in the system's shell (`\ls`; see [shell commands](ipc.md#shell-commands)), unless the shell

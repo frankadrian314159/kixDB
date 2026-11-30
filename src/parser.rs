@@ -22,6 +22,7 @@ pub fn is_unary_keyword(s: &str) -> bool {
             | "null"
             | "string"
             | "reciprocal"
+            | "exit"
             | "floor"
             | "ceiling"
             | "signum"
