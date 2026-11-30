@@ -2717,7 +2717,7 @@ fn div_mod_op(lhs: &K, rhs: &K, div: bool) -> KResult<K> {
 }
 
 /// `a div b` (the quotient rounded down) or `a mod b` (what is left, with the sign of `b`).
-fn div_mod(a: &K, b: &K, div: bool) -> KResult<K> {
+pub(crate) fn div_mod(a: &K, b: &K, div: bool) -> KResult<K> {
     if matches!(a, K::Float(_) | K::Real(_)) || matches!(b, K::Float(_) | K::Real(_)) {
         let (x, y) = (a.as_f64()?, b.as_f64()?);
         let q = (x / y).floor();

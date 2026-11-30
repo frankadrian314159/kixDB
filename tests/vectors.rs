@@ -433,3 +433,26 @@ fn many_groups_and_runs_of_one_key_give_the_same_totals() {
         assert_eq!(eval(&mut c, code), expected, "{code}");
     }
 }
+
+#[test]
+fn verbs_of_two_numbers_give_what_the_loops_over_lists_give() {
+    let mut c = Server::new().connect();
+    // (applied to atoms, many verbs take a short way of their own)
+    let numbers = ["0", "1", "-7", "3", "0N", "0W", "-0W", "9223372036854775806", "0f", "-0f", "2.5", "-4f", "0n", "0w", "-0w"];
+    for a in numbers {
+        for b in numbers {
+            for op in ["+", "-", "*", "%", "=", "<>", "<", "<=", ">", ">=", "&", "|", "div", "mod"] {
+                // (a number and a list of one take the long way)
+                let (atoms, listed) = (format!("({a}) {op} ({b})"), format!("first ({a}) {op} enlist {b}"));
+                match eval(&mut c, &listed) {
+                    error if error.starts_with('\'') => assert_eq!(eval(&mut c, &atoms), error, "{atoms}"),
+                    _ => agree(&mut c, &atoms, &listed),
+                }
+            }
+        }
+        agree(&mut c, &format!("neg ({a})"), &format!("first neg enlist {a}"));
+    }
+    assert_eq!(eval(&mut c, "(not 1b; not 0b; neg 5; neg 0N)"), "(0b;1b;-5;0N)");
+    // in a function, a global and a local change where they are
+    assert_eq!(eval(&mut c, "g: 1; f: {[n] s: 0; i: 0; while[i < n; s+: i; i+: 1; g+: 1]; s}; (g; f 100)"), "101 4950");
+}

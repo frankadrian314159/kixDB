@@ -1,5 +1,36 @@
 # Benchmark results: scale factor 0.3
 
+## Loops over single numbers
+
+Measured 2026-11-29 **on battery**, which is slower than mains power: commit `92d734f` and this section's change and
+the next one's together, run back to back, **one run each**, on 6 cores. `+ - * %`, comparisons, `&`, `|`, `div` and
+`mod` of two longs or floats, and `neg` and `not`, are now worked out at once ([atoms.rs](../src/engine/atoms.rs))
+instead of going through the checks for every kind of value; global variables are looked up with the faster hash
+function that locals already use. Milliseconds:
+
+| Workload | Before | now |
+| --- | ---: | ---: |
+| `while` loop of 1,000,000 | 891 | 551 |
+| `fib 25` | 357 | 251 |
+| `{1+x*x} each` of 1,000,000 | 847 | 531 |
+
+One construct at a time, a million times each (`do[1000000; ...]`):
+
+| In the loop | Before | now |
+| --- | ---: | ---: |
+| nothing but a constant | 20 | 19 |
+| a local variable | 33 | 34 |
+| a global variable | 74 | 58 |
+| `a+b` of locals | 269 | 116 |
+| `a<b` of locals | 259 | 112 |
+| `a+:1` of a local | 278 | 142 |
+| `neg a` of a global | 207 | 109 |
+| `a:b` of globals | 690 | 570 |
+| a call of `{x}` | 508 | 421 |
+
+Runs on battery vary widely (`a+b+a+b` took 269 and 357 ms in two builds that do not differ there). Calls and writes to
+globals are now the dearest parts of a loop; where their time goes was not broken down, as no profiler is installed.
+
 ## Windows, scans, joins and grouping
 
 Measured 2026-11-29 **on battery**, which is slower than mains power: commit `92d734f` and this change, run back to
