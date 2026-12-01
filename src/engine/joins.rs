@@ -783,13 +783,28 @@ pub fn window_join(
     let r_time = &rf.vals[rf.col_idx(time_col).ok_or_else(|| KError::value(resolve(time_col)))?];
 
     let nrows = lf.nrows();
-    let (mut buckets, probe) = key_buckets(&l_eq, nrows, &r_eq, rf.nrows());
-    by_time(&mut buckets, &*typed::comparer(r_time, r_time));
+    let order = typed::comparer(r_time, r_time);
+    // as in `aj`, the rows of each key of parted quotes are found where they lie; else they are listed and put in order
+    let runs = match (l_eq.as_slice(), r_eq.as_slice()) {
+        (&[l], &[r]) => parted_rows(l, r, &*order),
+        _ => None,
+    };
+    let numbers: Vec<usize> = (0..if runs.is_some() { rf.nrows() } else { 0 }).collect();
+    let listed = runs.is_none().then(|| {
+        let (mut buckets, probe) = key_buckets(&l_eq, nrows, &r_eq, rf.nrows());
+        by_time(&mut buckets, &*order);
+        (buckets, probe)
+    });
     let (from_lo, from_hi) = (typed::comparer(r_time, &lo_vec), typed::comparer(r_time, &hi_vec));
 
     // the quotes of each row's window
     let windows: Vec<&[usize]> = par::tabulate(nrows, |r| {
-        let Some(b) = buckets.get(probe[r]) else { return &[][..] };
+        // the quotes of the row's key, in order of time
+        let b: &[usize] = match (&runs, &listed) {
+            (Some(runs), _) => &numbers[runs[r].clone()],
+            (None, Some((buckets, probe))) => buckets.get(probe[r]).map_or(&[], Vec::as_slice),
+            (None, None) => &[],
+        };
         // the first quote at or after `lo`, and the first after `hi`
         let first = typed::partition(b.len(), |m| from_lo(b[m], r) == Ordering::Less);
         let end = typed::partition(b.len(), |m| from_hi(b[m], r) != Ordering::Greater);
