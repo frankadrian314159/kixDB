@@ -215,6 +215,36 @@ fn kix_serve_refuses_to_listen_unprotected_beyond_this_machine() {
     assert!(allowed.contains("WARNING") && allowed.contains("cannot listen"), "{allowed}");
 }
 
+/// (Linux only: the shell limits the server's files, and `/proc` tells how much processor time it takes.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_out_of_file_descriptors_waits_without_using_the_processor() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+    let script = "ulimit -n 32; exec \"$0\" -p \"$1\"";
+    let mut server = std::process::Command::new("sh").args(["-c", script, env!("CARGO_BIN_EXE_kix-serve"), &port]).spawn().unwrap();
+    let connect = || std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    (0..500).find(|_| connect().map_err(|_| pause()).is_ok()).expect("a server that listens");
+    // more connections than it has files for: the rest wait to be accepted
+    let held: Vec<_> = (0..60).map(|_| connect().unwrap()).collect();
+    let ticks = || {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", server.id())).unwrap();
+        // (the 14th and 15th fields, in hundredths of a second; the 2nd, a name in brackets, may hold spaces)
+        stat.rsplit_once(") ").unwrap().1.split(' ').skip(11).take(2).map(|t| t.parse::<u64>().unwrap()).sum::<u64>()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let before = ticks();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let used = ticks() - before;
+    // when they leave it serves again
+    drop(held);
+    let served = IpcClient::connect_addr(&format!("127.0.0.1:{port}"), "u", "").and_then(|mut c| c.query_str("1+1"));
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(used < 50, "{used} hundredths of a second of processor time in 2 seconds");
+    assert_eq!(served.unwrap(), K::Long(2));
+}
+
 #[test]
 fn messages_of_every_size_arrive_whole() {
     let listener = Listener::bind(Server::new(), ("127.0.0.1", 0), IpcConfig::default()).unwrap();

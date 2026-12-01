@@ -1,4 +1,5 @@
 //! Resource & workspace metrics of a shard or control node, with Prometheus text exposition and the HTTP endpoint.
+use kixdb::limits::accept_pause;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -70,7 +71,13 @@ pub fn serve_http(addr: &str, render: impl Fn() -> String + Send + 'static) -> s
     let local = listener.local_addr()?;
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut s) = stream else { continue };
+            let mut s = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    std::thread::sleep(accept_pause(&e));
+                    continue;
+                }
+            };
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             let mut buf = [0u8; 1024];
             let n = s.read(&mut buf).unwrap_or(0);

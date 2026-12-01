@@ -1057,7 +1057,13 @@ impl Listener {
                 if stop_bg.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(stream) = incoming else { continue };
+                let stream = match incoming {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        std::thread::sleep(crate::limits::accept_pause(&e));
+                        continue;
+                    }
+                };
                 let srv = server.clone();
                 let cfg_c = cfg.clone();
                 let stop_c = stop_bg.clone();
