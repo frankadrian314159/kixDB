@@ -505,3 +505,10 @@ shards must match.
 * Tables move between shards (shuffle and broadcast) as kdb+ IPC bytes (with kixdb's own type for enumerations) inside
   Flight actions; query results stream as
   Arrow batches.
+* A shard makes the batches of a result as they are sent. Until the last has gone it keeps the result, so a table that is
+  changed meanwhile, whose columns the result shares, is copied first. A column of symbols with few distinct names (at
+  most one for every eight rows of its first batch) is sent as a dictionary: each name once in a batch, and a number a
+  row.
+* Between nodes, one HTTP/2 stream may have 16 MB, and one connection 32 MB, on the way before the receiver says that it
+  has taken some, so that a large result or load does not wait for that at every round trip. A node that falls behind may
+  hold that much for each connection.

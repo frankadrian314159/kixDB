@@ -1,5 +1,29 @@
 # Benchmark results: scale factor 0.3
 
+## Moving results between nodes and to clients
+
+Measured 2026-11-30 **on battery**, which is slower than mains power: commit `91286cb` and this change, run back to
+back by a temporary program, **one run each**, shard nodes in one process over loopback. Milliseconds:
+
+| Work | Before | now |
+| --- | ---: | ---: |
+| a cluster of 3 shards returning 2,000,000 rows of two longs | 90 | 59 |
+| the same of two symbol columns of 100 names | 235 | 84 |
+| those two, with a `where` clause that keeps every row: longs, symbols | 135, 468 | 64, 88 |
+| a 48 MB table sent to a shard, no delay and 5 and 25 ms each way | 246, 1736, 3941 | 234, 237, 651 |
+| the same table fetched from it | 180, 943, 2018 | 119, 207, 358 |
+| 200,000 messages published to a subscriber from q | 8357 | 4728 |
+
+* A shard held, beside a result of 114 MB, another 115 MB of Arrow batches, all made before the first was sent; it now
+  makes each as it is sent and holds 0.2 MB more.
+* The delays are those of a program that holds back what passes through it, with no limit on how much may be on its way:
+  a real network also limits how fast bytes go, which narrows what the larger HTTP/2 windows gain.
+* HTTP/2's own adjustment of window sizes was tried instead of fixed sizes, and was far slower with a delay.
+* A column of symbols of many names goes as before: as a dictionary, 450,000 names in 2,000,000 rows took longer to
+  encode and half as many bytes again.
+* A symbol that is decoded from IPC bytes, a saved column or what another node sends is no longer made into a string
+  first. (Not timed.)
+
 ## Less repeated work in several places
 
 Measured 2026-11-30 **on battery**, which is slower than mains power: commit `a267e97` and this change, run back to
@@ -16,7 +40,7 @@ back, **one run each**, on 6 cores. Milliseconds for one go at each:
 | `.Q.chk` of 20 partitions, now reading the columns' types and not the tables | 1072 | 34 |
 | opening and closing a workspace holding 10,000,000 symbols | 3017 | 2144 |
 
-* A symbol is no longer made into a string of its own while it is read from the log, a snapshot or another node, and a
+* A symbol is no longer made into a string of its own while it is read from the log or a snapshot, and a
   snapshot and each log record are serialized once, into one buffer with their headers, instead of being copied there.
   Their format is unchanged.
 * Raft no longer goes through its log for each entry that it appends, nor through every uncommitted entry for each

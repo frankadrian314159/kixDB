@@ -4,10 +4,13 @@
 //! `Int32Array`, `Int64Array`, `Float32Array`, `Float64Array`, `FixedSizeBinaryArray` for GUIDs, `StringArray`), carrying the exact kdb+ type code (`kix.type`) and
 //! attribute (`kix.attr`) in Arrow `Field` metadata so temporal types (`Date`, `Timestamp`, `Time`, `Minute`, ...) and
 //! interned symbols (`SymId`) reconstruct with zero loss. Nested/general columns travel as `BinaryArray` of IPC bytes.
+//! A column of few symbols travels as a dictionary of their names. Batches are made one at a time, as they are taken.
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, UInt8Type};
-use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, BinaryArray, FixedSizeBinaryArray, PrimitiveArray, RecordBatch};
+use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, PrimitiveArray, RecordBatch,
+};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowType, Field, Schema, SchemaRef};
 use kixdb::ipc::{decode_k_payload, encode_k_payload};
@@ -25,11 +28,15 @@ const META_COL_ATTR: &str = "kix.attr";
 /// The type that marks a column of packed strings, whose items are their text.
 const PACKED_STRINGS: i16 = 21;
 
-pub fn k_to_batches(val: &K, batch_rows: usize) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+/// The batches of a value, each made when it is asked for.
+pub type Batches = Box<dyn Iterator<Item = Result<RecordBatch, String>> + Send>;
+
+/// A value as Arrow: its schema, and its rows in batches of `batch_rows`.
+pub fn k_to_batches(val: K, batch_rows: usize) -> Result<(SchemaRef, Batches), String> {
     match val {
         // (a table without columns cannot be an Arrow batch: it travels packed, like a scalar)
-        K::Table(t) if t.ncols() > 0 => flip_to_batches(t, 0, "table", batch_rows),
-        K::KeyedTable(kt) => flip_to_batches(&kt.unkey(), kt.keys.ncols(), "keyed", batch_rows),
+        K::Table(t) if t.ncols() > 0 => Ok(flip_to_batches(Arc::unwrap_or_clone(t), 0, "table", batch_rows)),
+        K::KeyedTable(kt) => Ok(flip_to_batches(kt.unkey(), kt.keys.ncols(), "keyed", batch_rows)),
         scalar => {
             // Wrap non-table `K` (atom, vector, dict, null) as a 1-row single-column binary batch
             let mut smeta = HashMap::new();
@@ -39,19 +46,14 @@ pub fn k_to_batches(val: &K, batch_rows: usize) -> Result<(SchemaRef, Vec<Record
             let field = Field::new("_k", ArrowType::Binary, false).with_metadata(fmeta);
             let schema = Arc::new(Schema::new_with_metadata(vec![field], smeta));
             let mut b = BinaryBuilder::with_capacity(1, 64);
-            b.append_value(encode_k_payload(scalar));
-            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(b.finish())]).map_err(|e| e.to_string())?;
-            Ok((schema, vec![batch]))
+            b.append_value(encode_k_payload(&scalar));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(b.finish())]).map_err(|e| e.to_string());
+            Ok((schema, Box::new(std::iter::once(batch))))
         }
     }
 }
 
-pub fn flip_to_batches(
-    flip: &Flip,
-    key_count: usize,
-    kind_tag: &str,
-    batch_rows: usize,
-) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+fn flip_to_batches(flip: Flip, key_count: usize, kind_tag: &str, batch_rows: usize) -> (SchemaRef, Batches) {
     let mut smeta = HashMap::new();
     smeta.insert(META_KIX_KIND.into(), kind_tag.into());
     smeta.insert(META_KEY_COLS.into(), key_count.to_string());
@@ -65,33 +67,37 @@ pub fn flip_to_batches(
             let type_num = if matches!(cv, ColVec::Strings(..)) { PACKED_STRINGS } else { cv.type_num() };
             fmeta.insert(META_COL_TYPE.into(), type_num.to_string());
             fmeta.insert(META_COL_ATTR.into(), cv.attr().ipc_byte().to_string());
-            Field::new(resolve(c), arrow_type_for_colvec(cv), true).with_metadata(fmeta)
+            Field::new(resolve(c), arrow_type_for_colvec(cv, batch_rows), true).with_metadata(fmeta)
         })
         .collect();
 
     let schema = Arc::new(Schema::new_with_metadata(fields, smeta));
-    let nrows = flip.nrows();
-    if nrows == 0 {
-        let empty_cols: Result<Vec<ArrayRef>, String> = flip.vals.iter().map(|cv| colvec_slice_to_arrow(cv, 0, 0)).collect();
-        let batch = RecordBatch::try_new(schema.clone(), empty_cols?).map_err(|e| e.to_string())?;
-        return Ok((schema, vec![batch]));
-    }
-
-    let step = batch_rows.max(1);
-    let mut batches = Vec::new();
-    let mut start = 0usize;
-    while start < nrows {
-        let end = (start + step).min(nrows);
-        let arrs: Result<Vec<ArrayRef>, String> = flip.vals.iter().map(|cv| colvec_slice_to_arrow(cv, start, end)).collect();
-        let batch = RecordBatch::try_new(schema.clone(), arrs?).map_err(|e| e.to_string())?;
-        batches.push(batch);
-        start = end;
-    }
-    Ok((schema, batches))
+    let (shared, rows, step) = (schema.clone(), flip.nrows(), batch_rows.max(1));
+    // (a table without rows is one batch without rows)
+    let batches = (0..rows.max(1)).step_by(step).map(move |start| {
+        let end = (start + step).min(rows);
+        let columns = flip.vals.iter().zip(shared.fields()).map(|(cv, field)| colvec_slice_to_arrow(cv, start, end, field.data_type()));
+        RecordBatch::try_new(shared.clone(), columns.collect::<Result<_, _>>()?).map_err(|e| e.to_string())
+    });
+    (schema, Box::new(batches))
 }
 
-fn arrow_type_for_colvec(cv: &ColVec) -> ArrowType {
+/// A column of symbols travels as a dictionary, each name once and a number for each row, if it holds at most one name
+/// for this many rows of its first batch: it is then smaller, and each name is looked up once where it is read.
+const ROWS_A_NAME: usize = 8;
+
+fn few_names(sample: &[SymId]) -> bool {
+    let mut seen = foldhash::HashSet::default();
+    let room = sample.len() / ROWS_A_NAME;
+    room > 0 && sample.iter().all(|&s| {
+        seen.insert(s);
+        seen.len() <= room
+    })
+}
+
+fn arrow_type_for_colvec(cv: &ColVec, batch_rows: usize) -> ArrowType {
     match cv {
+        ColVec::Sym(_, xs) if few_names(&xs[..xs.len().min(batch_rows)]) => ArrowType::Dictionary(Box::new(ArrowType::Int32), Box::new(ArrowType::Utf8)),
         ColVec::Bool(_, _) => ArrowType::Boolean,
         ColVec::Byte(_, _) | ColVec::Char(_, _) => ArrowType::UInt8,
         ColVec::Guid(_, _) => ArrowType::FixedSizeBinary(16),
@@ -147,9 +153,21 @@ fn from_primitive<T: ArrowPrimitiveType>(
     Arc::new(out)
 }
 
-fn colvec_slice_to_arrow(cv: &ColVec, start: usize, end: usize) -> Result<ArrayRef, String> {
+fn colvec_slice_to_arrow(cv: &ColVec, start: usize, end: usize, kind: &ArrowType) -> Result<ArrayRef, String> {
     let n = end.saturating_sub(start);
     Ok(match cv {
+        ColVec::Sym(_, xs) if matches!(kind, ArrowType::Dictionary(..)) => {
+            let (mut numbers, mut names) = (foldhash::HashMap::<SymId, i32>::default(), StringBuilder::new());
+            let mut number = |s: SymId| {
+                let next = numbers.len() as i32;
+                *numbers.entry(s).or_insert_with(|| {
+                    names.append_value(resolve(s));
+                    next
+                })
+            };
+            let keys: Int32Array = xs[start..end].iter().map(|&s| (!s.is_null()).then(|| number(s))).collect();
+            Arc::new(DictionaryArray::try_new(keys, Arc::new(names.finish())).map_err(|e| e.to_string())?)
+        }
         ColVec::Bool(_, xs) => {
             #[cfg(target_endian = "little")]
             {
@@ -360,15 +378,15 @@ fn arrow_column_to_colvec(
         11 => {
             let mut out = Vec::with_capacity(total_rows);
             for b in batches {
-                let arr = b.column(ci).as_string::<i32>();
-                if arr.null_count() == 0 {
-                    for i in 0..arr.len() {
-                        out.push(intern(arr.value(i)));
+                let named = |name: Option<&str>| name.map_or(SymId::EMPTY, intern);
+                match b.column(ci).as_dictionary_opt::<Int32Type>() {
+                    // each name of a dictionary is looked up once
+                    Some(dictionary) => {
+                        let ids: Vec<SymId> = dictionary.values().as_string::<i32>().iter().map(named).collect();
+                        let id = |key: Option<i32>| key.and_then(|k| ids.get(k as usize).copied()).unwrap_or(SymId::EMPTY);
+                        out.extend(dictionary.keys().iter().map(id));
                     }
-                } else {
-                    for i in 0..arr.len() {
-                        out.push(if arr.is_null(i) { SymId::EMPTY } else { intern(arr.value(i)) });
-                    }
+                    None => out.extend(b.column(ci).as_string::<i32>().iter().map(named)),
                 }
             }
             ColVec::Sym(attr, Arc::new(out))
@@ -415,6 +433,36 @@ mod tests {
     use super::*;
     use kixdb::Server;
 
+    /// All the batches of a value.
+    fn batched(value: &K, batch_rows: usize) -> (SchemaRef, Vec<RecordBatch>) {
+        let (schema, batches) = k_to_batches(value.clone(), batch_rows).unwrap();
+        (schema, batches.collect::<Result<_, _>>().unwrap())
+    }
+
+    #[test]
+    fn columns_of_few_symbols_travel_as_dictionaries() {
+        let mut c = Server::new().connect();
+        // 1000 rows: few names, with nulls and an attribute, one name a row, and few names only to start with
+        let tbl = c
+            .eval("([] few: `p#asc 1000?``a`b`c; many: `$string til 1000; later: (100#`a),`$string til 900; n: til 1000)")
+            .unwrap();
+        let (schema, batches) = batched(&tbl, 100);
+        let dictionary = ArrowType::Dictionary(Box::new(ArrowType::Int32), Box::new(ArrowType::Utf8));
+        let types: Vec<&ArrowType> = schema.fields().iter().map(|f| f.data_type()).collect();
+        assert_eq!(types, [&dictionary, &ArrowType::Utf8, &dictionary, &ArrowType::Int64]);
+        assert_eq!(batches_to_k(&schema, &batches).unwrap(), tbl);
+        let (flip, _) = batch_to_flip(&schema, &batches[3].slice(5, 20)).unwrap().unwrap();
+        let K::Table(whole) = &tbl else { unreachable!() };
+        for (column, sent) in flip.vals.iter().zip(&whole.vals) {
+            assert!(column.len() == 20 && (0..20).all(|r| column.get_atom(r) == sent.get_atom(305 + r)));
+        }
+        // tables too short for a dictionary to be worth it, or without rows, keep their types
+        for value in [c.eval("([] s: `a`a`b)").unwrap(), c.eval("([] s: `symbol$())").unwrap(), c.eval("([s: 20#`x`y] v: til 20)").unwrap()] {
+            let (schema, batches) = batched(&value, 100);
+            assert_eq!(batches_to_k(&schema, &batches).unwrap(), value);
+        }
+    }
+
     #[test]
     fn roundtrips_tables_keyed_tables_temporals_nulls_and_scalars() {
         let srv = Server::new();
@@ -422,17 +470,17 @@ mod tests {
         let tbl = c
             .eval("([] d: 2026.11.24 0Nd; sym: `s#`AAPL`MSFT; px: 185.25 0n; qty: 100 0N; flag: 10b; sh: 1 0Nh; rl: 1.5 0Ne; note: (\"alpha\"; \"beta\"))")
             .unwrap();
-        let (schema, batches) = k_to_batches(&tbl, 1).unwrap();
+        let (schema, batches) = batched(&tbl, 1);
         assert_eq!(batches.len(), 2);
         let back = batches_to_k(&schema, &batches).unwrap();
         assert_eq!(back, tbl);
 
         let kt = c.eval("([sym: `AAPL`MSFT] bid: 185.1 412.2)").unwrap();
-        let (ks, kb) = k_to_batches(&kt, 100).unwrap();
+        let (ks, kb) = batched(&kt, 100);
         assert_eq!(batches_to_k(&ks, &kb).unwrap(), kt);
 
         let btbl = c.eval("([] id: til 130; ok: 0 = (til 130) mod 3; txt: string til 130)").unwrap();
-        let (bs, bb) = k_to_batches(&btbl, 50).unwrap();
+        let (bs, bb) = batched(&btbl, 50);
         assert_eq!(bb.len(), 3);
         assert_eq!(batches_to_k(&bs, &bb).unwrap(), btbl);
     }
@@ -447,7 +495,7 @@ mod tests {
                  x:flip `h`i`j`e`f`p`mm`d`z`nn`u`v`t!f each `short`int`long`real`float`timestamp`month`date`datetime`timespan`minute`second`time; x",
             )
             .unwrap();
-        let (schema, batches) = k_to_batches(&tbl, 100).unwrap();
+        let (schema, batches) = batched(&tbl, 100);
         for col in 0..schema.fields().len() {
             // a batch without nulls has no validity bitmap; the others mark exactly the null items
             assert!(batches[..3].iter().all(|b| b.column(col).nulls().is_none()));
@@ -470,7 +518,7 @@ mod tests {
                  x:([] g:g; b:`s#`byte$til[600] div 3; c:c); x",
             )
             .unwrap();
-        let (schema, batches) = k_to_batches(&tbl, 100).unwrap();
+        let (schema, batches) = batched(&tbl, 100);
         let types: Vec<&ArrowType> = schema.fields().iter().map(|f| f.data_type()).collect();
         assert_eq!(types, [&ArrowType::FixedSizeBinary(16), &ArrowType::UInt8, &ArrowType::UInt8]);
         for (col, nulls) in [(0, 40), (1, 0), (2, 40)] {
@@ -482,7 +530,7 @@ mod tests {
         assert_eq!(K::Table(Arc::new(flip)), c.eval("20#305_x").unwrap());
         // empty columns keep their types
         let none = c.eval("0#x").unwrap();
-        let (schema, batches) = k_to_batches(&none, 100).unwrap();
+        let (schema, batches) = batched(&none, 100);
         assert_eq!(batches_to_k(&schema, &batches).unwrap(), none);
     }
 

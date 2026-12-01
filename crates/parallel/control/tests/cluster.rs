@@ -796,3 +796,20 @@ fn rows_of_one_type_can_be_added_to_mixed_columns() {
         p.check(code);
     }
 }
+
+#[test]
+fn symbols_and_large_results_come_from_the_shards_whole() {
+    let mut p = Pair::new(3);
+    // more rows on each shard than a batch holds: symbols of a few names with nulls, of a name a row, and of few names
+    // in the first batches only
+    let table = "t: ([] k: til 60000; few: ``a`b`c (7 * til 60000) mod 4; many: `$string til 60000; later: (30000#`x),`$string til 30000)";
+    p.single.eval(table).unwrap();
+    p.session.eval(table).unwrap();
+    for code in [
+        "select from t", "select few, many, later from t where k > 100", "exec few from t", "select count i by few from t",
+        "select distinct later from t", "select k by many from t where k < 20", "select from t where later = `x, few = `a",
+        "select from t where k < 0",
+    ] {
+        p.check(code);
+    }
+}

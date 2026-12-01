@@ -13,6 +13,7 @@ use crate::{Connection, Server};
 use outbox::Wire;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -576,12 +577,13 @@ fn decode_k_counted(data: &[u8], mut p: usize, le: bool, rows: Option<usize>, de
     }
 }
 
-fn read_nul_str(data: &[u8], start: usize) -> KResult<(String, usize)> {
+/// The text before the next NUL, where it lies (a string is made of it only where it is not UTF-8), and what follows.
+fn read_nul_str(data: &[u8], start: usize) -> KResult<(Cow<'_, str>, usize)> {
     let rel = data
         .get(start..)
         .and_then(|s| s.iter().position(|&b| b == 0))
         .ok_or_else(|| KError::ipc("unterminated NUL string in IPC payload"))?;
-    let s = String::from_utf8_lossy(&data[start..start + rel]).into_owned();
+    let s = String::from_utf8_lossy(&data[start..start + rel]);
     Ok((s, start + rel + 1))
 }
 
@@ -600,6 +602,9 @@ pub(crate) fn encode_error_payload(err: &KError) -> Vec<u8> {
 /// Messages longer than this are compressed when the peer is on another machine (as kdb+ does).
 const COMPRESS_OVER: usize = 2000;
 
+/// The longest payload that is copied behind its header, to be written with it.
+const JOINED: usize = 1 << 16;
+
 fn write_ipc_frame<W: Write + ?Sized>(stream: &mut W, msg_type: u8, payload: &[u8], compress: bool) -> KResult<()> {
     let packed = if compress && payload.len() > COMPRESS_OVER { compress_kdb(payload) } else { None };
     let compressed = packed.is_some();
@@ -611,8 +616,13 @@ fn write_ipc_frame<W: Write + ?Sized>(stream: &mut W, msg_type: u8, payload: &[u
     hdr[2] = u8::from(compressed);
     hdr[3] = 0;
     hdr[4..8].copy_from_slice(&(total as u32).to_le_bytes());
-    stream.write_all(&hdr)?;
-    stream.write_all(payload)?;
+    // (written apart, the header and a small payload cost a system call each, and may go in a packet each)
+    if payload.len() <= JOINED {
+        stream.write_all(&[&hdr[..], payload].concat())?;
+    } else {
+        stream.write_all(&hdr)?;
+        stream.write_all(payload)?;
+    }
     stream.flush()?;
     Ok(())
 }

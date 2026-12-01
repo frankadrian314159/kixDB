@@ -1,6 +1,7 @@
 use kixdb::ipc::{IpcClient, IpcConfig, Listener};
-use kixdb::Server;
+use kixdb::{Attr, ColVec, Server, K};
 use std::process::Command;
+use std::sync::Arc;
 
 #[test]
 fn ipc_wire_codec_and_live_tcp_listener() {
@@ -212,4 +213,19 @@ fn kix_serve_refuses_to_listen_unprotected_beyond_this_machine() {
     // allowed to go on, it gets as far as the address
     let allowed = run(&["--insecure-clients"]);
     assert!(allowed.contains("WARNING") && allowed.contains("cannot listen"), "{allowed}");
+}
+
+#[test]
+fn messages_of_every_size_arrive_whole() {
+    let listener = Listener::bind(Server::new(), ("127.0.0.1", 0), IpcConfig::default()).unwrap();
+    let mut client = IpcClient::connect_addr(&listener.local_addr().to_string(), "", "").unwrap();
+    // payloads shorter and longer than what is written in one piece with its header, both ways
+    for n in [0, 1, 8000, 8190, 8192, 100_000] {
+        let numbers = client.query_str(&format!("til {n}")).unwrap();
+        let sent = K::Vector(ColVec::General(Attr::None, Arc::new(vec![K::sym("count"), numbers.clone()])));
+        assert_eq!((numbers.count(), client.query_k(&sent).unwrap()), (n, K::Long(n as i64)), "{n}");
+    }
+    let names = client.query_str("`$string til 5000").unwrap();
+    assert_eq!(names.count(), 5000);
+    assert_eq!(client.query_k(&K::Vector(ColVec::General(Attr::None, Arc::new(vec![K::sym("last"), names])))).unwrap(), K::sym("4999"));
 }
