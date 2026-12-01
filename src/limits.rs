@@ -58,6 +58,25 @@ pub fn accept_pause(error: &io::Error) -> Duration {
     Duration::from_millis(if matches!(error.kind(), ConnectionAborted | ConnectionReset | Interrupted) { 0 } else { 50 })
 }
 
+/// The most bytes that one list may take. A Mac grants requests for far more memory than it has and ends the process
+/// when that memory is used, so asking says too little there and the machine's memory is the limit.
+#[cfg(target_os = "macos")]
+fn most_bytes() -> usize {
+    extern "C" {
+        fn sysctlbyname(name: *const u8, old: *mut u64, old_len: *mut usize, new: *const u8, new_len: usize) -> i32;
+    }
+    let (mut bytes, mut len) = (0u64, std::mem::size_of::<u64>());
+    // SAFETY: the name ends in a zero byte, `bytes` has room for the `len` bytes that may be written, and nothing is set
+    let failed = unsafe { sysctlbyname(b"hw.memsize\0".as_ptr(), &mut bytes, &mut len, std::ptr::null(), 0) } != 0;
+    if failed { usize::MAX } else { bytes as usize }
+}
+
+/// Elsewhere a request for more than can be had is refused.
+#[cfg(not(target_os = "macos"))]
+fn most_bytes() -> usize {
+    usize::MAX
+}
+
 /// `'wsfull` if there is no memory for `items` items of `size` bytes: asking for more than there is would end the
 /// process. To be called before making a list whose length is given by a number.
 pub fn fits(items: usize, size: usize) -> KResult<()> {
@@ -65,7 +84,7 @@ pub fn fits(items: usize, size: usize) -> KResult<()> {
     // (a modest request is not tried first)
     if bytes > 1 << 28 {
         let mut trial = Vec::<u8>::new();
-        let given = trial.try_reserve_exact(bytes).is_ok();
+        let given = bytes <= most_bytes() && trial.try_reserve_exact(bytes).is_ok();
         // (or the compiler may leave the request out, and take it to have succeeded)
         std::hint::black_box(&trial);
         if !given {
@@ -85,5 +104,13 @@ mod tests {
         assert!(pause(io::ErrorKind::ConnectionAborted).is_zero());
         // as for too many open files, which has no kind of its own
         assert!(!pause(io::ErrorKind::Other).is_zero());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_refuses_a_list_larger_than_its_memory() {
+        let memory = most_bytes();
+        assert!((1 << 30..usize::MAX).contains(&memory), "{memory}");
+        assert_eq!(fits(memory + 1, 1).unwrap_err().signal, "wsfull");
     }
 }

@@ -6,4 +6,5 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      - run: cargo test --locked --workspace --features gui
+      # (every test program is run, so that one run shows all that fails)
+      - run: cargo test --locked --workspace --features gui --no-fail-fast
