@@ -10,7 +10,9 @@ in memory as columnar vectors, selected answers are recomputed independently in 
 cluster runners require every query's distributed answer to match a single-node engine. Each binary exits non-zero on
 any query error or answer mismatch.
 
-Measured timings and their analysis are in [Benchmark results: scale factor 0.3](benchmark-results.md).
+Measured timings and their analysis are in [Benchmark results: scale factor 0.3](benchmark-results.md). Versions 0.1
+and 0.4 are compared query by query at scale factor 0.5, with the q code of each query, in
+[v0.1 against v0.4](benchmark-v0.1-v0.4.md).
 
 ## Commands
 
