@@ -1,8 +1,11 @@
 //! What turns a runaway into a q error where it would otherwise end the process: calls or text nested too deeply
-//! (`'stack`) and lists too large for memory (`'wsfull`). Also the room on the stack that deeply nested values need.
+//! (`'stack`) and lists too large for memory (`'wsfull`). Also the room on the stack that deeply nested values need,
+//! and the pause a server takes when it can accept no more connections.
 use crate::error::{KError, KResult};
 use std::cell::Cell;
+use std::io;
 use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
 
 /// The most calls that may be running inside one another, and the most levels that source text may nest.
 pub const MAX_DEPTH: usize = 2000;
@@ -47,6 +50,14 @@ pub fn run_main<T: Send + 'static>(main: impl FnOnce() -> T + Send + 'static) ->
     spawn(main).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// How long a server waits before it accepts again after `error`. When the process is out of file descriptors (or the
+/// system of memory) the connection stays waiting, and asking again at once would take a whole core until another one
+/// closed. An error that concerns only the connection that was to be accepted needs no wait.
+pub fn accept_pause(error: &io::Error) -> Duration {
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    Duration::from_millis(if matches!(error.kind(), ConnectionAborted | ConnectionReset | Interrupted) { 0 } else { 50 })
+}
+
 /// `'wsfull` if there is no memory for `items` items of `size` bytes: asking for more than there is would end the
 /// process. To be called before making a list whose length is given by a number.
 pub fn fits(items: usize, size: usize) -> KResult<()> {
@@ -62,4 +73,17 @@ pub fn fits(items: usize, size: usize) -> KResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_waits_only_after_an_error_that_would_come_straight_back() {
+        let pause = |kind: io::ErrorKind| accept_pause(&kind.into());
+        assert!(pause(io::ErrorKind::ConnectionAborted).is_zero());
+        // as for too many open files, which has no kind of its own
+        assert!(!pause(io::ErrorKind::Other).is_zero());
+    }
 }

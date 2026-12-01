@@ -25,6 +25,7 @@ use kixdb::engine::joins::union_join;
 use kixdb::engine::writes::{check_new_keys, row_changes};
 use kixdb::engine::Write;
 use kixdb::ipc::encode_k_payload;
+use kixdb::limits::accept_pause;
 use kixdb::sym::{intern, SymId};
 use kixdb::{Attr, ColVec, Connection, Flip, KError, KResult, KeyedTable, Server, K};
 use std::collections::{BTreeMap, HashSet};
@@ -796,7 +797,13 @@ pub async fn spawn(node: ShardNode, addr: SocketAddr) -> std::io::Result<Running
 pub async fn spawn_on(node: ShardNode, listener: tokio::net::TcpListener) -> std::io::Result<RunningShard> {
     let addr = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    // (the library asks again at once after a connection that it could not accept)
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)).then(|next| async move {
+        if let Err(e) = &next {
+            tokio::time::sleep(accept_pause(e)).await;
+        }
+        next
+    });
     let mut builder = tonic::transport::Server::builder();
     if let Some(tls) = &node.core.peers.tls {
         builder = builder.tls_config(tls.server()).map_err(std::io::Error::other)?;
