@@ -7,7 +7,8 @@
 //! * action `mutate` runs an `update` / `delete` over a table slice;
 //! * action `shuffle` sends the rows of a scan straight to the shards that own them;
 //! * actions `status`, `metrics`, `members` and `raft` serve operations and replication.
-use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
+use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket};
 use futures::stream::{self, BoxStream};
@@ -16,6 +17,7 @@ use kix_shared_ces::arrowconv;
 use kix_shared_ces::metrics::NodeMetrics;
 use kix_shared_ces::pieces::{Assembly, ACTION_PIECE};
 use kix_shared_ces::route::shards_of;
+use kix_shared_ces::tls::{CONNECTION_WINDOW, STREAM_WINDOW};
 use kix_shared_ces::NodeTls;
 use kix_shared_ces::wire::{self, moving_var, ord_var, Fragment, LoadMode, LoadReq, MemberReq, MoveReq, MutateReq, ShardStatus, ShuffleReq, TxnReq, Work};
 use kixdb::delta::{self, ColChange};
@@ -586,12 +588,16 @@ impl FlightService for ShardNode {
                 let value = evaluate(conn, &frag.work)?;
                 // (and again: a later master fences before it changes anything, so what was read is from before then)
                 check_term(&core.server, term)?;
-                arrowconv::k_to_batches(&value, BATCH_ROWS).map_err(|e| KError::new("cluster", e))
+                arrowconv::k_to_batches(value, BATCH_ROWS).map_err(|e| KError::new("cluster", e))
             })
             .await?;
+        // (each batch is made as the stream comes to take it, so that no second copy of the whole result is held)
+        let batches = batches.map(|batch| batch.map_err(|e| FlightError::ExternalError(e.into())));
         let out = FlightDataEncoderBuilder::new()
             .with_schema(schema)
-            .build(stream::iter(batches.into_iter().map(Ok)))
+            // (a dictionary of symbols goes as it is, with each batch)
+            .with_dictionary_handling(DictionaryHandling::Resend)
+            .build(stream::iter(batches))
             .map_err(internal);
         Ok(Response::new(out.boxed()))
     }
@@ -801,6 +807,8 @@ pub async fn spawn_on(node: ShardNode, listener: tokio::net::TcpListener) -> std
     let join = tokio::spawn(async move {
         let _ = builder
             .max_concurrent_streams(Some(1024))
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
             .add_service(service)
             .serve_with_incoming_shutdown(incoming, async {
                 let _ = stopped.await;
