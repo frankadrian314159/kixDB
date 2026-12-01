@@ -27,10 +27,11 @@ that a web page cannot have a browser send q to a server on its machine as the b
 Compressed messages are always accepted. Replies over 2,000 bytes are compressed for clients on other machines.
 
 Each client of a server takes three file descriptors, so the number of files that the system lets a process open limits
-the number of clients: with macOS's usual 256 that is about 80, and with Linux's usual 1024 about 340. Beyond it a new
-client is dropped, or waits until another leaves; the server tries again twenty times a second. Raise the limit before
-starting the server (`ulimit -n 4096`) where more are expected. Shard nodes and the metrics endpoint wait in the same
-way.
+the number of clients: with Linux's usual 1024 that is about 340. Beyond it a new client is dropped, or waits until
+another leaves; the server tries again twenty times a second. Raise the limit before starting the server
+(`ulimit -n 4096`) where more are expected. Shard nodes and the metrics endpoint wait in the same way. On macOS, where
+a process starts with 256, `kix`, `kix-serve`, `kix-shard` and `kix-cluster` raise their own limit at the start, to
+what the system allows up to 10,240 (about 3,400 clients).
 
 ## Callbacks
 
