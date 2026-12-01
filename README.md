@@ -98,7 +98,9 @@ cargo run --release --bin kix -- examples/loops/run.q      # q that spends its t
 ```
 
 The cluster tests start shard nodes in the test process and compare every answer with a single server, including a few
-thousand generated queries and writes.
+thousand generated queries and writes. Run together they need more open files than macOS allows by default, so on macOS
+cargo starts tests (and `cargo run` programs) with the limit raised to 4,096
+([.cargo/config.toml](.cargo/config.toml)).
 
 ## License
 
