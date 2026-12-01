@@ -15,7 +15,7 @@ use futures::{StreamExt, TryStreamExt};
 use kix_shared_ces::arrowconv;
 use kix_shared_ces::metrics::NodeMetrics;
 use kix_shared_ces::pieces::{Assembly, ACTION_PIECE};
-use kix_shared_ces::route::{shard_for_keys, shard_of};
+use kix_shared_ces::route::shards_of;
 use kix_shared_ces::NodeTls;
 use kix_shared_ces::wire::{self, moving_var, ord_var, Fragment, LoadMode, LoadReq, MemberReq, MoveReq, MutateReq, ShardStatus, ShuffleReq, TxnReq, Work};
 use kixdb::delta::{self, ColChange};
@@ -281,8 +281,8 @@ fn move_changes(conn: &mut Connection, staged: &Changes, req: &MoveReq) -> KResu
         MoveReq::Keep { table, cols, partitioned, slots, me } => {
             let (held, nkeys, ords) = slice(conn, staged, table)?;
             let keys = cols.iter().map(|c| held.col(intern(c)).ok_or_else(|| KError::value(c.clone()))).collect::<KResult<Vec<_>>>()?;
-            let values = |r| keys.iter().map(|k| k.get_atom(r)).collect::<Vec<K>>();
-            let kept: Vec<usize> = (0..held.nrows()).filter(|&r| shard_of(&values(r), *partitioned, slots) == *me).collect();
+            let places = shards_of(keys, *partitioned, slots, held.nrows());
+            let kept: Vec<usize> = places.enumerate().filter(|&(_, shard)| shard == *me).map(|(r, _)| r).collect();
             (table, held.gather(&kept), nkeys, kept.iter().map(|&r| ords[r]).collect(), None)
         }
         MoveReq::Merge { table } => {
@@ -408,9 +408,7 @@ impl Core {
                 .map(|c| rows.col(intern(c)).ok_or_else(|| wire::status_of(&KError::value(c.clone()))))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut owned = vec![Vec::new(); peers.len()];
-            for r in 0..rows.nrows() {
-                let values: Vec<K> = keys.iter().map(|k| k.get_atom(r)).collect();
-                let shard = shard_for_keys(&values, &slots);
+            for (r, shard) in shards_of(keys, false, &slots, rows.nrows()).enumerate() {
                 owned.get_mut(shard).ok_or_else(|| Status::invalid_argument("bad slot map"))?.push(r);
             }
             owned.iter().map(|idx| rows.gather(idx)).collect()

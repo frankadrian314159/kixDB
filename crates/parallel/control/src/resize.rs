@@ -248,9 +248,8 @@ impl Inner {
                 let held = self.wait(self.shard(from)?.query(select(t.name, &cols, vec![])))?;
                 let (keys, _) = unkey(&held).ok_or_else(|| cluster_error("a shard did not return a table"))?;
                 let (keys, ords) = with_ordinals(vec![keys])?;
-                for (r, ord) in ords.into_iter().enumerate() {
-                    let values: Vec<K> = keys.vals.iter().map(|c| c.get_atom(r)).collect();
-                    let to = layout.place(&values, &after.slots);
+                let places = layout.places(keys.vals.iter().collect(), &after.slots, ords.len());
+                for (ord, to) in ords.into_iter().zip(places) {
                     if to != from {
                         moving.push((ord, from, to));
                     }
