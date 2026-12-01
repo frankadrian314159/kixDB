@@ -5,7 +5,7 @@
 //! the control node can put together without looking at the rows again: see [`Kind`].
 use crate::catalog::{column_type, Names, Table, EFFECTS};
 use crate::merge::{self, Aggs};
-use kix_shared_ces::route::shard_of;
+use kix_shared_ces::route::{shard_of, shards_of};
 use kixdb::ast::{ColSpec, Expr, QSql, QSqlKind};
 use kixdb::engine::qsql::resolve_col_names;
 use kixdb::engine::DistMode;
@@ -46,6 +46,11 @@ impl Layout {
     /// The shard of a row with these values of the distribution columns.
     pub fn place(&self, values: &[K], slots: &[u32]) -> usize {
         shard_of(values, matches!(self, Layout::Part(_)), slots)
+    }
+
+    /// The shard of each of `rows` rows, whose values of the distribution columns are in `cols`.
+    pub fn places<'a>(&self, cols: Vec<&'a ColVec>, slots: &'a [u32], rows: usize) -> impl Iterator<Item = usize> + 'a {
+        shards_of(cols, matches!(self, Layout::Part(_)), slots, rows)
     }
 }
 

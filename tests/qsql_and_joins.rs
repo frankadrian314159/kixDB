@@ -392,3 +392,22 @@ fn mixed_columns_stay_mixed_as_rows_are_added() {
     c.eval("`t insert (6; `z); `kt upsert (9; `z)").unwrap();
     assert_eq!(c.eval("(count t; count kt)").unwrap(), c.eval("6 4").unwrap());
 }
+
+#[test]
+fn window_joins_find_parted_quotes_where_they_lie() {
+    let mut c = kixdb::Server::new().connect();
+    c.eval("quote: `sym`time xasc ([] sym: 3000?`a`b`c`d; time: 3000?1000; bid: 3000?100f; ask: 3000?100f)").unwrap();
+    // (one key's times are out of order in a second table, which is then not read as it lies)
+    c.eval("parted: update `p#sym from quote; mixed: update `p#sym from `sym xasc reverse quote").unwrap();
+    c.eval("trade: `time xasc ([] sym: 200?`a`b`c`d`none; time: 200?1100); w: -20 20 +\\: trade `time").unwrap();
+    for q in ["parted", "mixed"] {
+        for join in ["wj", "wj1"] {
+            for aggs in ["(max;`bid); (min;`ask)", "(::;`bid); ({sum x};`ask)", "(count;`bid)"] {
+                let run = |t: String| format!("{join}[w; `sym`time; trade; ({t}; {aggs})]");
+                // (a copy sorted afresh is not parted, so its quotes are listed key by key)
+                let same = format!("{} ~ {}", run(format!("`sym`time xasc {q}")), run(q.into()));
+                assert_eq!(c.eval(&same).unwrap().to_string(), "1b", "{same}");
+            }
+        }
+    }
+}

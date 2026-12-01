@@ -71,6 +71,25 @@ fn partitions_are_viewed_and_filled() {
 }
 
 #[test]
+fn columns_of_symbols_and_strings_are_read_in_part() {
+    let (_dir, mut c) = workspace();
+    // one partition with strings packed, one with them as a list, which then has rows added to the ends of its files
+    c.eval("full: ([] sym: 60?`b`a`c; note: {x#\"abcdefg\"} each 60?8; n: til 60)").unwrap();
+    c.eval("t: full; .Q.dpft[`:db; 2026.01.01; `n; `t]").unwrap();
+    c.eval("`:db/2026.01.02/t/ set .Q.en[`:db] 40#full; `:db/2026.01.02/t/ upsert .Q.en[`:db] 40_full; delete t from `.").unwrap();
+    c.eval("`:db/2026.01.03/other/ set .Q.en[`:db] ([] s: `x`y; v: (\"u\";\"vw\"); l: (1 2; `float$()); f: 1 2f)").unwrap();
+    // the partitions that lack a table are given it with no rows and the columns' types
+    check(&mut c, &[("r: .Q.chk `:db; count each r", "1 1 0"), ("system \"l db\"; count each (select from other; select from t)", "2 120")]);
+    check(&mut c, &[("(exec t from meta select from other where date=2026.01.01) ~ exec t from meta select from other", "1b")]);
+    for day in ["2026.01.01", "2026.01.02"] {
+        for wanted in ["n=0", "n=59", "n in 0 1 2 41 42 59", "n>20, n<30", "n>100", "sym=`a", "n>=0"] {
+            let same = format!("(`n xasc select sym: value sym, note, n from t where date={day}, {wanted}) ~ `n xasc select from full where {wanted}");
+            assert_eq!(c.eval(&same).unwrap().to_string(), "1b", "{day} {wanted}");
+        }
+    }
+}
+
+#[test]
 fn a_variable_and_a_mounted_table_replace_each_other() {
     let (_dir, mut c) = workspace();
     check(&mut c, &[

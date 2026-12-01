@@ -1241,9 +1241,8 @@ impl Inner {
             .collect::<KResult<Vec<_>>>()?;
         let base = self.next_ord.fetch_add(rows.nrows() as i64, Ordering::SeqCst);
         let mut owned = vec![Vec::new(); n];
-        for r in 0..rows.nrows() {
-            let values: Vec<K> = keys.iter().map(|k| k.get_atom(r)).collect();
-            owned[layout.place(&values, &slots)].push(r);
+        for (r, shard) in layout.places(keys, &slots, rows.nrows()).enumerate() {
+            owned[shard].push(r);
         }
         Ok(owned
             .into_iter()

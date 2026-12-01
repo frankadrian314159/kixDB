@@ -1,5 +1,29 @@
 # Benchmark results: scale factor 0.3
 
+## Less repeated work in several places
+
+Measured 2026-11-30 **on battery**, which is slower than mains power: commit `a267e97` and this change, run back to
+back, **one run each**, on 6 cores. Milliseconds for one go at each:
+
+| Work | Before | now |
+| --- | ---: | ---: |
+| `sum x*y` of 10,000,000 floats, now added up without making `x*y` | 16.8 | 8.0 |
+| `x wsum y` of the same, now without copies and on all threads | 49.8 | 5.3 |
+| `.j.j` of a table of 100,000 rows and 3 columns, written into one buffer | 199 | 69 |
+| `wj` on 2,000,000 parted quotes for 100,000 trades, which are now found where they lie | 73 | 53 |
+| a symbol and a string column of 100 rows of a partition of 2,000,000 | 723 | 25 |
+| the same for every 100th row, asked as `0=n mod 100`, which is not applied while loading | 744 | 700 |
+| `.Q.chk` of 20 partitions, now reading the columns' types and not the tables | 1072 | 34 |
+| opening and closing a workspace holding 10,000,000 symbols | 3017 | 2144 |
+
+* A symbol is no longer made into a string of its own while it is read from the log, a snapshot or another node, and a
+  snapshot and each log record are serialized once, into one buffer with their headers, instead of being copied there.
+  Their format is unchanged.
+* Raft no longer goes through its log for each entry that it appends, nor through every uncommitted entry for each
+  reply, and the cluster no longer makes a list of values for each row that it routes to a shard. These were not timed.
+* `wsum` and `wavg` of 100,000 items or more are now added up in the pieces that `sum` takes, so that their last digits
+  can differ from before; `x wsum y` is now `sum x*y`, where neither list has nulls.
+
 ## Functions as compiled code
 
 Measured 2026-11-30 on the [loops corpus](benchmarks.md#loops-and-calls): commit `8605229`, and functions compiled to

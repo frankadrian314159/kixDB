@@ -4,13 +4,13 @@
 //! hash by their canonical `i64` representation, so every process routes `` `AAPL `` or `42` to the exact same shard while
 //! preserving intra-shard time order.
 use kixdb::sym::resolve;
-use kixdb::K;
+use kixdb::{ColVec, K};
 
 pub const SLOTS: usize = 1024;
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
+    for b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -22,18 +22,18 @@ pub fn key_hash(val: &K) -> u64 {
         return 0;
     }
     match val {
-        K::Sym(s) => fnv1a64(resolve(*s).as_bytes()),
-        K::Char(c) => fnv1a64(&[*c]),
-        K::Guid(g) => fnv1a64(g),
-        K::Vector(kixdb::ColVec::Char(_, bs)) => fnv1a64(bs),
+        K::Sym(s) => fnv1a64(resolve(*s).bytes()),
+        K::Char(c) => fnv1a64([*c]),
+        K::Guid(g) => fnv1a64(*g),
+        K::Vector(kixdb::ColVec::Char(_, bs)) => fnv1a64(bs.iter().copied()),
         _ => {
             if let Ok(n) = val.as_i64() {
-                fnv1a64(&n.to_le_bytes())
+                fnv1a64(n.to_le_bytes())
             } else if let Ok(f) = val.as_f64() {
                 let bits = if f == 0.0 { 0 } else { f.to_bits() };
-                fnv1a64(&bits.to_le_bytes())
+                fnv1a64(bits.to_le_bytes())
             } else {
-                fnv1a64(&val.hash_key())
+                fnv1a64(val.hash_key())
             }
         }
     }
@@ -63,8 +63,8 @@ pub fn shard_for_keys(values: &[K], slots: &[u32]) -> usize {
     match values {
         [one] => shard_for_key(one, slots),
         _ => {
-            let hashes: Vec<u8> = values.iter().flat_map(|v| key_hash(v).to_le_bytes()).collect();
-            slots.get(slot_of(fnv1a64(&hashes))).copied().unwrap_or(0) as usize
+            let hashes = values.iter().flat_map(|v| key_hash(v).to_le_bytes());
+            slots.get(slot_of(fnv1a64(hashes))).copied().unwrap_or(0) as usize
         }
     }
 }
@@ -83,6 +83,17 @@ pub fn shard_of(values: &[K], partitioned: bool, slots: &[u32]) -> usize {
         [value, ..] if partitioned => shard_for_partition(value, slots),
         _ => shard_for_keys(values, slots),
     }
+}
+
+/// The shard of each of `rows` rows of a table whose distribution columns are `cols`, as [`shard_of`] places them.
+pub fn shards_of<'a>(cols: Vec<&'a ColVec>, partitioned: bool, slots: &'a [u32], rows: usize) -> impl Iterator<Item = usize> + 'a {
+    // (one list of values serves every row)
+    let mut values = Vec::with_capacity(cols.len());
+    (0..rows).map(move |r| {
+        values.clear();
+        values.extend(cols.iter().map(|c| c.get_atom(r)));
+        shard_of(&values, partitioned, slots)
+    })
 }
 
 /// The slot map for `shards` shards that moves as few of `slots` as can be: each shard ends with its share. What a shard
@@ -120,6 +131,21 @@ pub fn rebalanced(slots: &[u32], shards: usize) -> Vec<u32> {
 mod tests {
     use super::*;
     use kixdb::sym::intern;
+
+    #[test]
+    fn rows_are_placed_by_their_columns_as_single_rows_are() {
+        let slots = even_slots(4);
+        let (syms, numbers) = (["AAPL", "MSFT", "IBM"].map(intern), vec![42, -1, 0]);
+        let syms = ColVec::Sym(kixdb::Attr::None, std::sync::Arc::new(syms.to_vec()));
+        let numbers = ColVec::Long(kixdb::Attr::None, std::sync::Arc::new(numbers));
+        // (the shards that these keys have always had)
+        let placed = |cols: Vec<&ColVec>| shards_of(cols, false, &slots, 3).collect::<Vec<_>>();
+        assert_eq!(placed(vec![&syms, &numbers]), [3, 1, 0]);
+        assert_eq!(placed(vec![&syms]), [3, 3, 0]);
+        for (row, shard) in placed(vec![&numbers, &syms]).into_iter().enumerate() {
+            assert_eq!(shard, shard_of(&[numbers.get_atom(row), syms.get_atom(row)], false, &slots));
+        }
+    }
 
     #[test]
     fn symbols_and_integers_route_deterministically_and_evenly() {

@@ -115,7 +115,7 @@ cannot, `Load` and `Assign` look for the local and then the global, as the walke
 | `value "a:5"`, qSQL and parse trees read and make locals by name | A call's frame is searched by name, and takes names made as it runs |
 | `\d` inside a function changes which globals it means | A global is looked up again if another namespace is current |
 | A function does not see the locals of its caller | Each call has its own registers |
-| `x*y+z` of large float lists goes through them once | A verb that is an argument of another is marked `later`; only the instruction that takes its result sees it pending |
+| `x*y+z` and `sum x*y` of large float lists go through them once | A verb that is an argument of another, or of `sum`, is marked `later`; only the instruction that takes its result sees it pending |
 | A request can be cancelled, and `exit` stops everything | Looked for on entering a function, at the foot of loops, and after whatever may run q: calls, assignments, handed-back expressions and verbs that are not worked out in the instruction |
 | `'stack` after 2,000 nested calls, `.z.s`, the backtrace | The same list of running functions |
 | `peach` and cluster shards | `Code` never changes once made, and is shared |

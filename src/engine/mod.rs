@@ -1160,6 +1160,10 @@ impl<'a> Engine<'a> {
             }
 
             Expr::Unary { op, arg } => {
+                // (`sum x*y` adds up the products as it works them out)
+                if resolve(*op) == "sum" && matches!(&**arg, Expr::Binary { op, .. } if fuse::op(resolve(*op)).is_some()) {
+                    return self.eval_sum(*op, arg);
+                }
                 if let Expr::Var(name) = &**arg {
                     if let Some(pt) = self.unshadowed_partitioned(*name) {
                         match resolve(*op) {

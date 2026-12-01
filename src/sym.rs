@@ -104,7 +104,17 @@ impl Serialize for SymId {
 
 impl<'de> Deserialize<'de> for SymId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(intern(&s))
+        // (a name that is there already is looked up where it lies: no string is made of it)
+        struct Name;
+        impl serde::de::Visitor<'_> for Name {
+            type Value = SymId;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a symbol's name")
+            }
+            fn visit_str<E>(self, name: &str) -> Result<SymId, E> {
+                Ok(intern(name))
+            }
+        }
+        deserializer.deserialize_str(Name)
     }
 }

@@ -598,19 +598,14 @@ impl<S: Storage> Raft<S> {
 
     fn advance_commit(&mut self) {
         let last = self.last_index();
-        for idx in ((self.commit_index + 1)..=last).rev() {
-            if self.term_at(idx) != Some(self.term) {
-                continue;
-            }
-            let replicated = self
-                .conf
-                .voters
-                .iter()
-                .filter(|m| m.id == self.id || self.match_index.get(&m.id).copied().unwrap_or(0) >= idx)
-                .count();
-            if replicated >= self.conf.quorum() {
-                self.commit_index = idx;
-                break;
+        // the highest index that a quorum of the voters has: what was matched, from the most, by the last of a quorum
+        let has = |m: &Member| if m.id == self.id { last } else { self.matched(m.id) };
+        let mut matched: Vec<u64> = self.conf.voters.iter().map(has).collect();
+        matched.sort_unstable_by(|a, b| b.cmp(a));
+        // (terms only rise along the log: if that entry is not of this term, none before it is)
+        if let Some(index) = matched.get(self.conf.quorum() - 1).map(|&index| index.min(last)) {
+            if index > self.commit_index && self.term_at(index) == Some(self.term) {
+                self.commit_index = index;
             }
         }
         if self.role == Role::Leader && !self.conf.is_voter(self.id) && !self.has_pending_conf() {
@@ -680,7 +675,8 @@ impl<S: Storage> Raft<S> {
                 let mut changed_from: Option<u64> = None;
                 for e in &entries {
                     if self.term_at(e.index) != Some(e.term) {
-                        self.log.retain(|x| x.index < e.index);
+                        // (the log holds every index after the base, in order: what goes is its end)
+                        self.log.truncate((e.index - self.base_index - 1) as usize);
                         if changed_from.is_none() {
                             changed_from = Some(e.index);
                         }
@@ -927,7 +923,54 @@ mod tests {
         assert_eq!((again.last_index(), again.commit_index), (10, 10));
     }
 
-    #[derive(Clone)]
+    #[test]
+    fn what_differs_from_the_leader_is_cut_off_the_end_of_the_log() {
+        let storage = Shared(Default::default());
+        let config = Config { id: 1, peers: vec![2, 3], election_ticks: 8, heartbeat_ticks: 2, seed: 1, join: false };
+        let mut follower = Raft::new(config.clone(), storage.clone());
+        let entry = |term, index| Entry { term, index, data: vec![term as u8], conf: None };
+        let append = |term, prev_index, prev_term, entries| Msg::Append { term, prev_index, prev_term, entries, commit: 0 };
+        follower.step(2, append(1, 0, 0, (1..=5).map(|i| entry(1, i)).collect()));
+        // a later leader agrees about the first two entries only, and has two of its own after them
+        follower.step(3, append(2, 1, 1, vec![entry(1, 2), entry(2, 3), entry(2, 4)]));
+        let terms = |node: &Raft<Shared>| (1..=node.last_index()).map(|i| node.term_at(i).unwrap()).collect::<Vec<_>>();
+        assert_eq!(terms(&follower), [1, 1, 2, 2]);
+        assert_eq!(terms(&Raft::new(config, storage)), [1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn what_a_quorum_has_is_committed_once_it_reaches_an_entry_of_the_leaders_term() {
+        // a node with three entries of an earlier term, which becomes the leader of five
+        let storage = Shared(Default::default());
+        let entry = |index| Entry { term: 1, index, data: vec![1], conf: None };
+        storage.0.borrow_mut().append_entries(1, &[entry(1), entry(2), entry(3)]);
+        storage.0.borrow_mut().save_hard_state(&HardState { term: 1, voted_for: None });
+        let config = Config { id: 1, peers: vec![2, 3, 4, 5], election_ticks: 8, heartbeat_ticks: 2, seed: 1, join: false };
+        let mut leader = Raft::new(config, storage);
+        while leader.role != Role::Candidate {
+            leader.tick();
+        }
+        let term = leader.term;
+        for from in [2, 3] {
+            leader.step(from, Msg::VoteReply { term, granted: true });
+        }
+        for value in 0..3 {
+            leader.propose(vec![value]).unwrap();
+        }
+        let last = leader.last_index();
+        let has = |leader: &mut Raft<Shared>, from, match_index| {
+            leader.step(from, Msg::AppendReply { term, success: true, match_index });
+            leader.commit_index
+        };
+        // entries of the earlier term are not committed by being on a quorum
+        assert_eq!((has(&mut leader, 2, 3), has(&mut leader, 3, 3)), (0, 0));
+        // the third highest of what the five have is what a quorum has
+        assert_eq!((has(&mut leader, 2, last), has(&mut leader, 3, last - 2)), (0, last - 2));
+        assert_eq!((has(&mut leader, 4, last - 1), has(&mut leader, 5, 1)), (last - 1, last - 1));
+        assert_eq!(has(&mut leader, 3, last), last);
+    }
+
+    #[derive(Clone, Default)]
     struct Shared(std::rc::Rc<std::cell::RefCell<MemStorage>>);
 
     impl Storage for Shared {

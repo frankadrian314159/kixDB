@@ -4,74 +4,120 @@ use crate::error::{KError, KResult};
 use crate::sym::resolve;
 use crate::types::*;
 use serde_json::Value;
+use std::io::Write;
 use std::sync::Arc;
-
-fn quoted(s: &str) -> String {
-    Value::String(s.into()).to_string()
-}
 
 /// `x` as JSON, floats to `\P` digits. Infinities are written `inf` and `-inf`, as kdb+ does, or with `null_infinities`
 /// as `null`.
 pub fn write(x: &K, null_infinities: bool) -> String {
-    let item = |x: &K| write(x, null_infinities);
-    let infinity = |negative: bool| match null_infinities {
-        true => "null".to_string(),
-        false => if negative { "-inf" } else { "inf" }.to_string(),
-    };
-    let whole = |v: i64, top: i64| match v {
-        v if v == top => infinity(false),
-        v if v == -top => infinity(true),
-        v if v < -top => "null".into(),
-        v => v.to_string(),
-    };
-    let float = |v: f64| match v {
-        v if v.is_nan() => "null".into(),
-        v if v.is_infinite() => infinity(v < 0.0),
-        v => crate::display::float(v),
-    };
-    // dates are written with dashes, and a null time is empty
-    let time = |x: &K, dashes: usize| match x.is_null() {
-        true => quoted(""),
-        false => quoted(&x.cell_text().trim_end_matches('m').replacen('.', "-", dashes)),
-    };
-    let object = |pairs: Vec<(String, String)>| {
-        let pairs: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}:{v}", quoted(&k))).collect();
-        format!("{{{}}}", pairs.join(","))
-    };
-    let array = |items: Vec<String>| format!("[{}]", items.join(","));
-    let table = |t: &Flip| {
-        let names: Vec<String> = t.cols.iter().map(|&c| resolve(c).into()).collect();
-        let row = |r| object(names.iter().cloned().zip(t.vals.iter().map(|c| item(&c.get_atom(r)))).collect());
-        array((0..t.nrows()).map(row).collect())
-    };
-    match x {
-        K::Null => "null".into(),
-        K::Bool(b) => b.to_string(),
-        K::Byte(b) => quoted(&format!("{b:02x}")),
-        K::Short(v) => whole(i64::from(*v), i64::from(INF_SHORT)),
-        K::Int(v) => whole(i64::from(*v), i64::from(INF_INT)),
-        K::Long(v) => whole(*v, INF_LONG),
-        K::Real(v) => float(f64::from(*v)),
-        K::Float(v) => float(*v),
-        K::Char(c) => quoted(&(*c as char).to_string()),
-        K::Sym(s) => quoted(resolve(*s)),
-        K::Guid(_) | K::Minute(_) | K::Second(_) | K::Time(_) | K::Timespan(_) => time(x, 0),
-        K::Month(_) => time(x, 1),
-        K::Date(_) | K::Timestamp(_) | K::Datetime(_) => time(x, 2),
-        K::Enum(_, v) => item(v),
-        K::Vector(v @ ColVec::Char(..)) => quoted(&v.as_str().unwrap_or_default()),
-        K::Vector(v) => array((0..v.len()).map(|i| item(&v.get_atom(i))).collect()),
-        K::Table(t) => table(t),
-        K::KeyedTable(t) => table(&t.unkey()),
-        K::Dict(d) => {
-            let nth = |side: &K, i: usize| crate::engine::ops::index_k(side, &[Some(K::Long(i as i64))]).unwrap_or(K::Null);
-            let key = |i| {
-                let key = nth(&d.keys, i);
-                key.as_str().unwrap_or_else(|| key.cell_text())
-            };
-            object((0..d.keys.count()).map(|i| (key(i), item(&nth(&d.vals, i)))).collect())
+    let mut json = Json { out: Vec::new(), null_infinities };
+    json.value(x);
+    String::from_utf8(json.out).expect("JSON is text")
+}
+
+/// The text so far: everything is written into it, as it is read.
+struct Json {
+    out: Vec<u8>,
+    null_infinities: bool,
+}
+
+impl Json {
+    fn plain(&mut self, text: &str) {
+        self.out.extend_from_slice(text.as_bytes());
+    }
+
+    fn quoted(&mut self, text: &str) {
+        serde_json::to_writer(&mut self.out, text).expect("memory takes any text");
+    }
+
+    /// `count` things between `ends`, with commas between them.
+    fn between(&mut self, ends: [u8; 2], count: usize, mut each: impl FnMut(&mut Self, usize)) {
+        self.out.push(ends[0]);
+        for i in 0..count {
+            if i > 0 {
+                self.out.push(b',');
+            }
+            each(self, i);
         }
-        K::Func(f) => quoted(&f.source_text()),
+        self.out.push(ends[1]);
+    }
+
+    fn infinity(&mut self, negative: bool) {
+        self.plain(match (self.null_infinities, negative) {
+            (true, _) => "null",
+            (false, true) => "-inf",
+            (false, false) => "inf",
+        });
+    }
+
+    fn whole(&mut self, v: i64, top: i64) {
+        match v {
+            v if v == top => self.infinity(false),
+            v if v == -top => self.infinity(true),
+            v if v < -top => self.plain("null"),
+            v => write!(self.out, "{v}").expect("memory takes any text"),
+        }
+    }
+
+    fn float(&mut self, v: f64) {
+        match v {
+            v if v.is_nan() => self.plain("null"),
+            v if v.is_infinite() => self.infinity(v < 0.0),
+            v => self.plain(&crate::display::float(v)),
+        }
+    }
+
+    /// Dates are written with dashes, and a null time is empty.
+    fn time(&mut self, x: &K, dashes: usize) {
+        match x.is_null() {
+            true => self.quoted(""),
+            false => self.quoted(&x.cell_text().trim_end_matches('m').replacen('.', "-", dashes)),
+        }
+    }
+
+    /// The rows of a table, as objects with its columns' names.
+    fn table(&mut self, t: &Flip) {
+        let names: Vec<&str> = t.cols.iter().map(|&c| resolve(c)).collect();
+        self.between(*b"[]", t.nrows(), |json, r| {
+            json.between(*b"{}", names.len(), |json, c| {
+                json.quoted(names[c]);
+                json.out.push(b':');
+                json.value(&t.vals[c].get_atom(r));
+            })
+        });
+    }
+
+    fn value(&mut self, x: &K) {
+        match x {
+            K::Null => self.plain("null"),
+            K::Bool(b) => self.plain(if *b { "true" } else { "false" }),
+            K::Byte(b) => self.quoted(&format!("{b:02x}")),
+            K::Short(v) => self.whole(i64::from(*v), i64::from(INF_SHORT)),
+            K::Int(v) => self.whole(i64::from(*v), i64::from(INF_INT)),
+            K::Long(v) => self.whole(*v, INF_LONG),
+            K::Real(v) => self.float(f64::from(*v)),
+            K::Float(v) => self.float(*v),
+            K::Char(c) => self.quoted((*c as char).encode_utf8(&mut [0; 4])),
+            K::Sym(s) => self.quoted(resolve(*s)),
+            K::Guid(_) | K::Minute(_) | K::Second(_) | K::Time(_) | K::Timespan(_) => self.time(x, 0),
+            K::Month(_) => self.time(x, 1),
+            K::Date(_) | K::Timestamp(_) | K::Datetime(_) => self.time(x, 2),
+            K::Enum(_, v) => self.value(v),
+            K::Vector(v @ ColVec::Char(..)) => self.quoted(&v.as_str().unwrap_or_default()),
+            K::Vector(v) => self.between(*b"[]", v.len(), |json, i| json.value(&v.get_atom(i))),
+            K::Table(t) => self.table(t),
+            K::KeyedTable(t) => self.table(&t.unkey()),
+            K::Dict(d) => {
+                let nth = |side: &K, i: usize| crate::engine::ops::index_k(side, &[Some(K::Long(i as i64))]).unwrap_or(K::Null);
+                self.between(*b"{}", d.keys.count(), |json, i| {
+                    let key = nth(&d.keys, i);
+                    json.quoted(&key.as_str().unwrap_or_else(|| key.cell_text()));
+                    json.out.push(b':');
+                    json.value(&nth(&d.vals, i));
+                })
+            }
+            K::Func(f) => self.quoted(&f.source_text()),
+        }
     }
 }
 
