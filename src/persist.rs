@@ -159,13 +159,12 @@ impl Persist {
     }
 
     pub fn append_record(&mut self, rec: &WalRecord, force_sync: bool) -> KResult<()> {
-        let payload = postcard::to_allocvec(rec).map_err(|e| KError::io(format!("WAL serialize failed: {e}")))?;
-        let crc = crc32fast::hash(&payload);
-        let mut frame = Vec::with_capacity(12 + payload.len());
-        frame.extend_from_slice(&WAL_MAGIC);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&crc.to_le_bytes());
-        frame.extend_from_slice(&payload);
+        // (serialized after room for the header, so that there is one copy of it)
+        let mut frame = postcard::to_extend(rec, vec![0; 12]).map_err(|e| KError::io(format!("WAL serialize failed: {e}")))?;
+        let (length, crc) = ((frame.len() - 12) as u32, crc32fast::hash(&frame[12..]));
+        frame[..4].copy_from_slice(&WAL_MAGIC);
+        frame[4..8].copy_from_slice(&length.to_le_bytes());
+        frame[8..12].copy_from_slice(&crc.to_le_bytes());
 
         self.wal_file.write_all(&frame)?;
         if force_sync && self.opts.sync_wal {
@@ -185,12 +184,10 @@ impl Persist {
 
     pub fn checkpoint(&mut self, ws: &Workspace) -> KResult<()> {
         let snap = export_snapshot(ws, ws.clock);
-        let payload = postcard::to_allocvec(&snap).map_err(|e| KError::io(format!("snapshot serialize failed: {e}")))?;
-        let crc = crc32fast::hash(&payload);
-        let mut out = Vec::with_capacity(8 + payload.len());
-        out.extend_from_slice(&SNAP_MAGIC);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&payload);
+        let mut out = postcard::to_extend(&snap, vec![0; 8]).map_err(|e| KError::io(format!("snapshot serialize failed: {e}")))?;
+        let crc = crc32fast::hash(&out[8..]);
+        out[..4].copy_from_slice(&SNAP_MAGIC);
+        out[4..8].copy_from_slice(&crc.to_le_bytes());
 
         let tmp_path = self.dir.join("kix.snap.tmp");
         let final_path = self.dir.join("kix.snap");
