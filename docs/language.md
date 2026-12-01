@@ -98,7 +98,8 @@ What would otherwise end the process signals an error that can be trapped:
   evaluates itself), or source text nested more than 2,000 deep.
 * `'stack` also: bytes from a client, or given to `-9!`, that hold a value nested more than 100,000 deep.
 * `'wsfull`: a list for which there is no memory, where its length is given by a number: `til`, `#`, `?` (roll and
-  deal), `$` (padding), `where` and `cross`.
+  deal), `$` (padding), `where` and `cross`. macOS grants requests for more memory than it has, so on a Mac such a
+  list is also refused if its estimated size is more than the machine's physical memory.
 
 Memory that runs out in other ways, as a list that grows in a loop does, still ends the process, and so does a value
 nested very deeply: `kix`, `kix-serve` and a cluster's control node handle hundreds of thousands of levels (fewer in
