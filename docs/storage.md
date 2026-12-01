@@ -271,6 +271,7 @@ whose partitions belong to it too.
   cached `O(1)` hash, run-range, and inverted indexes. A column keeps `` `g# `` as it is added to (`insert`, `,:`); its
   index is built the second time the column is looked in without having changed.
 * Splayed and partitioned column files are read through read-only OS memory mappings (`Mmap`), extracting only the
-  surviving rows when filtered. What a file holds is never rewritten where it is, so a query that is reading it is not
+  surviving rows when filtered: of symbols and strings too, whose lengths vary, only those are made, after going over
+  the others. What a file holds is never rewritten where it is, so a query that is reading it is not
   disturbed (see [A splayed table on disk](#a-splayed-table-on-disk)). Another program that rewrites mapped files must
   replace them too.

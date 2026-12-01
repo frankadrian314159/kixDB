@@ -335,6 +335,12 @@ fn read_mapped_col(buf: &[u8], path: &Path, rows: Option<&[usize]>, added: Optio
         None => cv,
     };
     let (m, n) = (idx.len(), added.unwrap_or(n));
+    // symbols and strings are of many lengths: those wanted are found by going over the rest, which makes nothing of them
+    if matches!(tag_byte, 0 | 11 | 21) && m > 0 && idx.windows(2).all(|w| w[0] < w[1]) && idx[m - 1] < n {
+        if let Some(cv) = read_some(buf, data_off, tag_byte, peek_flat_vec_header(buf, path)?.3, idx) {
+            return Ok(wrap(cv));
+        }
+    }
     let cv = match tag_byte {
         1 => {
             let end = data_off.checked_add(n).ok_or_else(|| KError::ipc("truncated bool vec"))?;
@@ -436,6 +442,55 @@ fn read_mapped_col(buf: &[u8], path: &Path, rows: Option<&[usize]>, added: Optio
         }
     };
     Ok(wrap(cv))
+}
+
+/// The items at `idx`, which rise, of the `stored` items of a column of symbols (type 11), packed strings (21) or a list
+/// (0) of strings, whose items start at `from`; `None` if it is not that, for it to be read whole.
+fn read_some(buf: &[u8], from: usize, tag_byte: i8, stored: usize, idx: &[usize]) -> Option<ColVec> {
+    let data = buf.get(from..)?;
+    // how far the items have been gone over
+    let (mut at, mut passed) = (0usize, 0usize);
+    Some(match tag_byte {
+        11 => {
+            let mut names = data.split(|&b| b == 0);
+            let mut name = |r: usize| {
+                let found = names.nth(r - passed);
+                passed = r + 1;
+                found.map(|s| intern(&String::from_utf8_lossy(s)))
+            };
+            ColVec::Sym(Attr::None, Arc::new(idx.iter().map(|&r| name(r)).collect::<Option<_>>()?))
+        }
+        // the lengths of all the strings, then their text
+        21 => {
+            let (lengths, text) = data.split_at_checked(stored.checked_mul(4)?)?;
+            let length = |r: usize| u32::from_le_bytes(lengths[r * 4..r * 4 + 4].try_into().unwrap()) as usize;
+            let (mut kept, mut bytes) = (Vec::with_capacity(idx.len()), Vec::new());
+            for &r in idx {
+                at += (passed..r).map(length).sum::<usize>();
+                bytes.extend_from_slice(text.get(at..at.checked_add(length(r))?)?);
+                kept.push(length(r) as u32);
+                (at, passed) = (at + length(r), r + 1);
+            }
+            ColVec::of_strings(Attr::None, crate::strings::Strings::from_parts(kept, bytes)?)
+        }
+        // each string as a list of characters: its type, attribute, length and text
+        _ => {
+            let string = |at: usize| -> Option<&[u8]> {
+                let &[10, 0, a, b, c, d] = data.get(at..at.checked_add(6)?)? else { return None };
+                data.get(at + 6..(at + 6).checked_add(u32::from_le_bytes([a, b, c, d]) as usize)?)
+            };
+            let mut items = Vec::with_capacity(idx.len());
+            for &r in idx {
+                while passed < r {
+                    (at, passed) = (at + 6 + string(at)?.len(), passed + 1);
+                }
+                items.push(crate::strings::value(string(at)?));
+            }
+            let mut list = ColVec::General(Attr::None, Arc::new(items));
+            list.pack();
+            list
+        }
+    })
 }
 
 pub fn read_flat_k(path: &Path) -> KResult<K> {
@@ -655,6 +710,21 @@ pub fn write_splayed_table(dir: &Path, flip: &Flip, sync: bool) -> KResult<()> {
     set_current(dir, &Current { version: next, added: None }, sync)?;
     remove_old_versions(dir, &files);
     Ok(())
+}
+
+/// The splayed table at `dir` with its columns' types and no rows, reading no more of the column files than says so.
+pub fn splayed_schema(dir: &Path) -> KResult<Flip> {
+    on_version(dir, |files, _| {
+        let cols = listed_columns(files)?;
+        let empty = |&c: &SymId| {
+            let path = files.join(resolve(c));
+            let mut column = read_schema_col(&Mmap::open(&path)?, &path)?;
+            column.set_attr_unchecked(Attr::None);
+            Ok(column)
+        };
+        let vals = cols.iter().map(empty).collect::<KResult<_>>()?;
+        Flip::new(cols, vals)
+    })
 }
 
 /// The splayed table at `dir` with its columns' types and no rows, to convert rows that are to be added to it; `None`

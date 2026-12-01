@@ -279,8 +279,7 @@ impl Engine<'_> {
         for entry in fs::read_dir(&last.3)? {
             let path = entry?.path();
             if storage::is_splayed(&path) {
-                let table = storage::read_splayed_table(&path, None)?;
-                let empty = Flip { cols: table.cols, vals: table.vals.iter().map(|v| v.take(0)).collect() };
+                let empty = storage::splayed_schema(&path)?;
                 templates.push((path.file_name().map(|n| n.to_os_string()).unwrap_or_default(), empty));
             }
         }
