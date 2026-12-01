@@ -50,7 +50,8 @@ pub(crate) enum Op {
     /// `item`: the register of a local that is given one index, and the verb if there is one, with which the item may be
     /// written straight into what the register holds.
     IndexAssign { name: SymId, indices: Vec<Option<Operand>>, verb: Option<SymId>, from: Operand, item: Option<(Reg, Option<Verb>)> },
-    /// `x name y`. `later`: an argument of another such verb, which may leave a list of floats to be worked out with it.
+    /// `x name y`. `later`: an argument of another such verb, or of `sum`, which may leave a list of floats to be worked
+    /// out by that.
     Binary { to: Reg, verb: Option<Verb>, name: &'static str, x: Operand, y: Operand, later: bool },
     Unary { to: Reg, name: SymId, x: Operand },
     /// A list of the values, which are given first item first.
@@ -288,7 +289,11 @@ impl Compiler {
                     return self.handed(e);
                 }
                 let mark = self.next;
-                let x = self.value(arg);
+                // (`sum` can take a list that is yet to be worked out, and add it up without making it)
+                let x = match &**arg {
+                    Expr::Binary { op: verb, .. } if resolve(*op) == "sum" && fuse::op(resolve(*verb)).is_some() => self.binary(arg, true),
+                    _ => self.value(arg),
+                };
                 self.result_at(mark, |to| Op::Unary { to, name: *op, x })
             }
             Expr::List(items) => {

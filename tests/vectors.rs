@@ -518,3 +518,21 @@ fn one_at_a_time(e: &str) -> String {
     }
     e.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')).map_or_else(|| e.to_string(), one_at_a_time)
 }
+
+#[test]
+fn a_sum_of_arithmetic_is_the_sum_of_the_list_it_would_make() {
+    let mut c = kixdb::Server::new().connect();
+    c.eval("n: 300007; x: n?1000f; y: n?1000f; x[n?n]: 0n; y[n?n]: 0n; same: {(-8!x)~-8!y}").unwrap();
+    for code in [
+        "same[sum x*y; {sum x} x*y]", "same[sum x+y*2; {sum x} x+y*2]", "same[sum (x-y)%x; {sum x} (x-y)%x]", "same[sum x*0n; {sum x} x*0n]",
+        "same[sum 3#x*y; {sum x} 3#x*y]", "same[{[x;y] sum x*y}[x;y]; {sum x} x*y]", "same[{[x] a:sum (x*x)+x; a} x; {sum x} (x*x)+x]",
+        "same[exec sum a*b from ([] a: x; b: y); {sum x} x*y]", "sum[1 2*3]=9", "(sum (1 2;3 4)*2) ~ 8 12",
+        // weighted sums are the sums of the products
+        "same[x wsum y; sum x*y]", "1e-9>abs (x wavg y)-(x wsum y)%sum x where not null y", "(3 4 wsum 1 2) = 11f",
+    ] {
+        assert_eq!(c.eval(code).unwrap().to_string(), "1b", "{code}");
+    }
+    for failing in ["sum x*1 2", "sum x+`a", "{sum x*y}[1 2 3f; 1 2f]"] {
+        assert!(c.eval(failing).is_err(), "{failing}");
+    }
+}

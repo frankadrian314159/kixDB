@@ -1899,7 +1899,12 @@ fn wrapping_total(xs: &[i64]) -> i64 {
 }
 
 fn float_total(xs: &[f64]) -> f64 {
-    par::pieces(xs, |p| p.iter().filter(|v| !v.is_nan()).copied().sum::<f64>()).into_iter().sum()
+    par::pieces(xs, float_part).into_iter().sum()
+}
+
+/// The sum of the non-null values of one piece of a list that `float_total` adds up.
+pub(crate) fn float_part(piece: &[f64]) -> f64 {
+    piece.iter().filter(|v| !v.is_nan()).copied().sum()
 }
 
 pub fn sum_op(x: &K) -> KResult<K> {
@@ -4355,25 +4360,32 @@ fn weighted_op(lhs: &K, rhs: &K, divide_by_weights: bool) -> KResult<K> {
         return Ok(K::Float(if divide_by_weights { if w == 0.0 { f64::NAN } else { x } } else { w * x }));
     }
     let ws = match lhs {
-        K::Vector(cv) => cv.as_f64_vec().ok_or_else(|| KError::ty("wavg/wsum weights must be numeric"))?,
-        a => vec![a.as_f64()?; rhs.count()],
+        K::Vector(cv) => floats(cv).ok_or_else(|| KError::ty("wavg/wsum weights must be numeric"))?,
+        a => Cow::Owned(vec![a.as_f64()?; rhs.count()]),
     };
     let xs = match rhs {
-        K::Vector(cv) => cv.as_f64_vec().ok_or_else(|| KError::ty("wavg/wsum values must be numeric"))?,
-        b => vec![b.as_f64()?; lhs.count()],
+        K::Vector(cv) => floats(cv).ok_or_else(|| KError::ty("wavg/wsum values must be numeric"))?,
+        b => Cow::Owned(vec![b.as_f64()?; lhs.count()]),
     };
     if ws.len() != xs.len() {
         return Err(KError::length("wavg/wsum length mismatch"));
     }
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (w, x) in ws.into_iter().zip(xs) {
-        if !w.is_nan() && !x.is_nan() {
-            num += w * x;
-            den += w;
-        }
-    }
+    let (num, den) = weighted_totals(&ws, &xs);
     Ok(K::Float(if divide_by_weights { if den == 0.0 { f64::NAN } else { num / den } } else { num }))
+}
+
+/// The sum of the products of weights and values, and that of the weights, where neither is null: added up in the
+/// pieces that `sum` takes.
+fn weighted_totals(ws: &[f64], xs: &[f64]) -> (f64, f64) {
+    let part = |(ws, xs): (&[f64], &[f64])| {
+        let pairs = ws.iter().zip(xs).filter(|(w, x)| !w.is_nan() && !x.is_nan());
+        pairs.fold((0.0, 0.0), |(num, den), (w, x)| (num + w * x, den + w))
+    };
+    if ws.len() < par::PAR {
+        return part((ws, xs));
+    }
+    let parts: Vec<(f64, f64)> = ws.par_chunks(par::PIECE).zip(xs.par_chunks(par::PIECE)).map(|(w, x)| part((w, x))).collect();
+    parts.into_iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
 fn cov_cor_op(lhs: &K, rhs: &K, corr: bool) -> KResult<K> {

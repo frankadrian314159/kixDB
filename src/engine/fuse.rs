@@ -2,15 +2,17 @@
 //! result, without first making a list for `x*y` and one for `z-x`. The pass goes over the lists a piece at a time, on
 //! all threads.
 //!
+//! `sum` of such an expression adds it up as it goes, and makes no list at all.
+//!
 //! An expression of these verbs, with one among the arguments of another, is evaluated here, right to left as ever. A
 //! verb whose arguments are a large list of floats and another as long, or a long or float atom, is only noted; its result is worked out together with those
 //! of the verbs around it, when something else needs the value. As that can neither signal nor be seen to happen later,
 //! the answers are the same. Every other use of the verbs is applied where it stands, so there are no rules here for
 //! other types.
-use super::{atoms, par, Engine, StepErr};
+use super::{atoms, ops, par, Engine, StepErr};
 use crate::ast::Expr;
 use crate::error::KResult;
-use crate::sym::resolve;
+use crate::sym::{resolve, SymId};
 use crate::types::*;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -185,6 +187,26 @@ impl Engine<'_> {
             }
             None => Term::Value(self.eval_binary_dispatch(name, &left.value(), &right.value())?),
         })
+    }
+
+    /// `sum arg`, where `arg` applies one of these verbs.
+    pub(super) fn eval_sum(&mut self, op: SymId, arg: &Expr) -> Result<K, StepErr> {
+        let term = self.term(arg)?;
+        Ok(self.sum(op, term)?)
+    }
+
+    /// `sum` (which `op` names) of `term`.
+    pub(super) fn sum(&mut self, op: SymId, term: Term) -> KResult<K> {
+        let Term::Later(node, len, _) = term else { return self.eval_unary_dispatch(op, &term.value()) };
+        // (added up in the pieces that `sum` of a list takes, so that the answer is the same in every bit)
+        let total = |room: &mut Vec<f64>, i: usize| {
+            let start = i * par::PIECE;
+            let items = &mut room[..(len - start).min(par::PIECE)];
+            items.chunks_mut(PIECE).enumerate().for_each(|(j, part)| node.fill(start + j * PIECE, part));
+            ops::float_part(items)
+        };
+        let totals: Vec<f64> = (0..len.div_ceil(par::PIECE)).into_par_iter().map_init(|| vec![0.0; par::PIECE], total).collect();
+        Ok(K::Float(totals.into_iter().sum()))
     }
 
     /// An argument: one of these verbs applied is left to be worked out later, if it can be.

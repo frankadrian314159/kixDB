@@ -203,8 +203,13 @@ impl Engine<'_> {
                     }
                 }
                 Op::Unary { to, name, x } => {
+                    // (a list that is yet to be worked out is given only to `sum`)
+                    let pending = later.iter().position(|(r, _)| Operand::Reg(*r) == x);
                     let x = self.take(code, x);
-                    let value = self.eval_unary_dispatch(name, &x)?;
+                    let value = match pending {
+                        Some(i) => self.sum(name, later.swap_remove(i).1)?,
+                        None => self.eval_unary_dispatch(name, &x)?,
+                    };
                     self.halted()?;
                     self.put(to, value);
                 }

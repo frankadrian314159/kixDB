@@ -9,7 +9,7 @@ use std::ops::Range;
 /// Inputs shorter than this are not worth handing to other threads.
 pub const PAR: usize = 100_000;
 /// The items a thread takes at a time.
-const PIECE: usize = 32_768;
+pub(crate) const PIECE: usize = 32_768;
 
 /// Share work among a thread for each processor core, not one for each of the two that a core may run: the second adds
 /// processor time and no speed. `RAYON_NUM_THREADS` says otherwise. For a program, before its first query: one that
